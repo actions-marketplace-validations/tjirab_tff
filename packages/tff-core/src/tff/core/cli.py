@@ -10,7 +10,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, NoReturn, Sequence
 
 from pydantic import ValidationError
 from rich.console import Console
@@ -18,15 +18,21 @@ from rich.markup import escape
 
 from tff.core.adapter import (
     PipelineAdapter,
+    call_adapter_run_checks,
     detect_provider,
     get_adapter,
     normalize_project_roots,
 )
 from tff.core.config import (
+    LAYER_PRESETS,
     MISSING_CONFIG_NOTICE,
+    apply_safe_mode,
+    detect_layer_preset,
     init_fitness_config,
+    is_safe_mode,
     load_fitness_config,
     resolve_project_path,
+    restore_safe_mode,
 )
 from tff.core.exceptions import (
     TffDependencyError,
@@ -147,7 +153,7 @@ def render_cli_error(
 def _detect_provider(
     project_root: Path | Sequence[Path], config_path: str | Path | None = None
 ) -> str:
-    """Detect whether a project is dbt, SQLMesh, or Dataform."""
+    """Detect whether a project is dbt, SQLMesh, Dataform, or Bruin."""
     return detect_provider(project_root, config_path=config_path)
 
 
@@ -240,6 +246,19 @@ def _convert_to_dependency_error(
 
 
 
+def positive_int(value: str) -> int:
+    """Validate that an argparse CLI value is a strictly positive integer (> 0)."""
+    try:
+        val = int(value)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError(f"Invalid integer value: {value!r}")
+    if val <= 0:
+        raise argparse.ArgumentTypeError(
+            f"Value must be a strictly positive integer (> 0), got {val}"
+        )
+    return val
+
+
 def _parse_checks(value: str | None) -> list[str] | None:
     if not value:
         return None
@@ -279,7 +298,7 @@ def _get_package_version(
     try:
         if target_site_packages:
             pkg_norm = pkg.lower().replace("_", "-")
-            dists = metadata.distributions(path=target_site_packages)
+            dists = metadata.distributions(path=list(target_site_packages))
             for dist in dists:
                 name = dist.metadata.get("Name")
                 if name and name.lower().replace("_", "-") == pkg_norm:
@@ -313,7 +332,7 @@ def _format_provider_status_display(
     target_site_packages: Sequence[str] | None = None,
 ) -> str:
     """Return formatted status string for the provider (e.g. 'dbt (core)', 'sqlmesh (sqlmesh 0.236.2 enabled)')."""
-    if provider in ("dbt", "dataform"):
+    if provider in ("dbt", "dataform", "bruin"):
         return f"{provider} [dim](core)[/dim]"
     if provider == "sqlmesh":
         has_sqlmesh, sqlmesh_ver = _get_sqlmesh_info(target_site_packages)
@@ -328,10 +347,10 @@ def _format_provider_status_display(
 class TffArgumentParser(argparse.ArgumentParser):
     _current_argv: list[str] | None = None
     _KNOWN_SUBCOMMANDS: tuple[str, ...] = (
-        "lint", "check", "health", "info", "help", "stats", "docs", "init", "action", "explain", "rules",
+        "lint", "check", "health", "info", "help", "stats", "docs", "init", "action", "explain", "rules", "lsp",
     )
 
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         sys.stderr.write(f"{self.prog}: error: {message}\n")
 
@@ -498,6 +517,8 @@ def _explain_single_check(check: CheckDefinition, console: Console | None = None
             prov_names.append("dbt")
         elif p.lower() == "dataform":
             prov_names.append("Dataform")
+        elif p.lower() == "bruin":
+            prov_names.append("Bruin")
         else:
             prov_names.append(p)
     console.print(f"[bold]Provider:[/bold]   {', '.join(prov_names)}")
@@ -682,6 +703,7 @@ def _render_complexity_inspection(
 
         kind_labels = {
             "case": "CASE",
+            "case_simple": "CASE (simple)",
             "when": "WHEN",
             "if": "IF",
             "where_and": "WHERE AND",
@@ -1013,12 +1035,29 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     TffArgumentParser._current_argv = args_list
 
-    debug_parent = argparse.ArgumentParser(add_help=False)
+    debug_parent = TffArgumentParser(add_help=False)
     debug_parent.add_argument(
         "--debug",
         action="store_true",
         default=argparse.SUPPRESS,
         help="Enable verbose debug logging output",
+    )
+
+    safe_mode_parent = TffArgumentParser(add_help=False)
+    safe_mode_parent.add_argument(
+        "--safe-mode",
+        "--no-plugins",
+        dest="safe_mode",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Block local Python plugins, SQLMesh Python rules/config.py, target .venv injection, and CLI subprocesses",
+    )
+    safe_mode_parent.add_argument(
+        "--no-safe-mode",
+        dest="safe_mode",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Allow local Python plugins and CLI subprocesses (overrides TFF_SAFE_MODE)",
     )
 
     parser = TffArgumentParser(
@@ -1044,7 +1083,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     lint_parser = subparsers.add_parser(
         "lint",
         aliases=["check"],
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="Run all enabled fitness checks (alias: check)",
     )
     lint_parser.add_argument(
@@ -1088,13 +1127,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     lint_parser.add_argument(
         "--dialect",
         default=None,
-        help="SQL dialect of models (dbt and Dataform; auto-inferred by default)",
+        help="SQL dialect of models (dbt, Dataform, and Bruin; auto-inferred by default)",
     )
     lint_parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
-        help="Path to precompiled Dataform compilation_result.json or manifest",
+        help="Path to precompiled manifest (dbt manifest.json, Dataform compilation_result.json, or Bruin parse-pipeline JSON)",
     )
     lint_parser.add_argument(
         "--json",
@@ -1111,6 +1150,18 @@ def _main_impl(argv: list[str] | None = None) -> int:
         "--github-annotations",
         action="store_true",
         help="Emit GitHub Actions workflow command annotations alongside console report",
+    )
+    lint_parser.add_argument(
+        "--annotations-level",
+        choices=["all", "errors-only"],
+        default="all",
+        help="Filter emitted GitHub Actions annotations by severity (default: all)",
+    )
+    lint_parser.add_argument(
+        "--max-annotations-per-file",
+        type=positive_int,
+        default=None,
+        help="Maximum number of GitHub Actions annotations to emit per file",
     )
     lint_parser.add_argument(
         "--junit-xml",
@@ -1131,13 +1182,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     )
     lint_parser.add_argument(
         "--workers",
-        type=int,
+        type=positive_int,
         default=None,
         help="Number of parallel worker processes for model loading and AST traversal",
     )
     lint_parser.add_argument(
         "--chunk-size",
-        type=int,
+        type=positive_int,
         default=None,
         help="Chunk size of models per thread worker during parallel rule execution",
     )
@@ -1167,7 +1218,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     )
 
     health_parser = subparsers.add_parser(
-        "health", parents=[debug_parent], help="Show project health report and scores"
+        "health", parents=[debug_parent, safe_mode_parent], help="Show project health report and scores"
     )
     health_parser.add_argument(
         "--project",
@@ -1192,13 +1243,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     health_parser.add_argument(
         "--dialect",
         default=None,
-        help="SQL dialect of models (dbt and Dataform; auto-inferred by default)",
+        help="SQL dialect of models (dbt, Dataform, and Bruin; auto-inferred by default)",
     )
     health_parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
-        help="Path to precompiled Dataform compilation_result.json or manifest",
+        help="Path to precompiled manifest (dbt manifest.json, Dataform compilation_result.json, or Bruin parse-pipeline JSON)",
     )
     health_parser.add_argument(
         "--fail-under",
@@ -1235,13 +1286,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     )
     health_parser.add_argument(
         "--workers",
-        type=int,
+        type=positive_int,
         default=None,
         help="Number of parallel worker processes for model loading and AST traversal",
     )
     health_parser.add_argument(
         "--chunk-size",
-        type=int,
+        type=positive_int,
         default=None,
         help="Chunk size of models per thread worker during parallel rule execution",
     )
@@ -1280,7 +1331,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     # Info subcommand
     info_parser = subparsers.add_parser(
         "info",
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="Show configuration and environment information",
         description="Show configuration and environment information",
     )
@@ -1350,7 +1401,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     # Docs subcommand
     docs_parser = subparsers.add_parser(
         "docs",
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="Generate HTML documentation and health dashboard",
         description="Generate HTML documentation and health dashboard",
     )
@@ -1377,13 +1428,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     docs_parser.add_argument(
         "--dialect",
         default=None,
-        help="SQL dialect of models (dbt and Dataform; auto-inferred by default)",
+        help="SQL dialect of models (dbt, Dataform, and Bruin; auto-inferred by default)",
     )
     docs_parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
-        help="Path to precompiled Dataform compilation_result.json or manifest",
+        help="Path to precompiled manifest (dbt manifest.json, Dataform compilation_result.json, or Bruin parse-pipeline JSON)",
     )
     docs_parser.add_argument(
         "--output",
@@ -1399,13 +1450,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     )
     docs_parser.add_argument(
         "--workers",
-        type=int,
+        type=positive_int,
         default=None,
         help="Number of parallel worker processes for model loading and AST traversal",
     )
     docs_parser.add_argument(
         "--chunk-size",
-        type=int,
+        type=positive_int,
         default=None,
         help="Chunk size of models per thread worker during parallel rule execution",
     )
@@ -1413,6 +1464,19 @@ def _main_impl(argv: list[str] | None = None) -> int:
         "--no-cache",
         action="store_true",
         help="Disable disk-based AST caching",
+    )
+    docs_parser.add_argument(
+        "--offline",
+        "--standalone",
+        action="store_true",
+        dest="offline",
+        help="Generate a self-contained offline dashboard with inlined assets (no external CDN requests)",
+    )
+    docs_parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        default=None,
+        help="Directory containing custom vendor assets to inline for offline mode",
     )
     docs_parser.add_argument(
         "--clear-cache",
@@ -1440,11 +1504,22 @@ def _main_impl(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Overwrite existing fitness_functions.yaml if present",
     )
+    init_parser.add_argument(
+        "--preset",
+        choices=list(LAYER_PRESETS.keys()),
+        default=None,
+        help="Layer hierarchy preset to scaffold (default, dbt-standard, medallion, kimball, domain-driven)",
+    )
+    init_parser.add_argument(
+        "--detect",
+        action="store_true",
+        help="Auto-detect the closest layer preset from project model directories and prefixes",
+    )
 
     # Action subcommand
     action_parser = subparsers.add_parser(
         "action",
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="Run tff GitHub Action pipeline (health scoring, baseline comparison, PR comment)",
         description="Run tff checks, compare against base branch, emit GitHub annotations, and create/update PR comments",
     )
@@ -1491,6 +1566,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
         help="Post or update PR summary comment with health score and violations ('true' or 'false', default: false)",
     )
     action_parser.add_argument(
+        "--comment-tag",
+        default=None,
+        help="Scoped identifier for PR comments in monorepos/matrix builds (default: derived from project path)",
+    )
+    action_parser.add_argument(
         "--github-token",
         default=None,
         help="GitHub token for PR comment creation/updating (default: GITHUB_TOKEN env var)",
@@ -1519,6 +1599,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
         help="Only gate and report violations for models/files modified in this pull request",
     )
     action_parser.add_argument(
+        "--delta-only",
+        "--delta",
+        action="store_true",
+        default=False,
+        dest="delta_only",
+        help="Delta mode: only gate, annotate, and report violations newly introduced vs base branch/manifest",
+    )
+    action_parser.add_argument(
         "--annotations",
         action="store_true",
         default=True,
@@ -1529,6 +1617,30 @@ def _main_impl(argv: list[str] | None = None) -> int:
         action="store_false",
         dest="annotations",
         help="Disable emitting GitHub Actions workflow command annotations",
+    )
+    action_parser.add_argument(
+        "--annotations-level",
+        choices=["all", "errors-only"],
+        default="all",
+        help="Filter emitted GitHub Actions annotations by severity (default: all)",
+    )
+    action_parser.add_argument(
+        "--max-annotations-per-file",
+        type=positive_int,
+        default=None,
+        help="Maximum number of GitHub Actions annotations to emit per file",
+    )
+    action_parser.add_argument(
+        "--compact-ledger",
+        action="store_true",
+        default=True,
+        help="Group PR comment ledger rows by model and rule (default: true)",
+    )
+    action_parser.add_argument(
+        "--no-compact-ledger",
+        action="store_false",
+        dest="compact_ledger",
+        help="Disable grouping PR comment ledger rows by model and rule",
     )
     action_parser.add_argument(
         "--pr-number",
@@ -1544,13 +1656,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     action_parser.add_argument(
         "--dialect",
         default=None,
-        help="SQL dialect of models (dbt and Dataform; auto-inferred by default)",
+        help="SQL dialect of models (dbt, Dataform, and Bruin; auto-inferred by default)",
     )
     action_parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
-        help="Path to precompiled Dataform compilation_result.json or manifest",
+        help="Path to precompiled manifest (dbt manifest.json, Dataform compilation_result.json, or Bruin parse-pipeline JSON)",
     )
     action_parser.add_argument(
         "--base-manifest",
@@ -1565,20 +1677,20 @@ def _main_impl(argv: list[str] | None = None) -> int:
     )
     action_parser.add_argument(
         "--workers",
-        type=int,
+        type=positive_int,
         default=None,
         help="Number of parallel worker processes for model loading and AST traversal",
     )
     action_parser.add_argument(
         "--chunk-size",
-        type=int,
+        type=positive_int,
         default=None,
         help="Chunk size of models per thread worker during parallel rule execution",
     )
 
     explain_parser = subparsers.add_parser(
         "explain",
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="Explain a fitness check, connascence category, and remediation steps",
         description="Explain a fitness check, connascence category, and remediation steps",
     )
@@ -1633,7 +1745,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     rules_parser = subparsers.add_parser(
         "rules",
-        parents=[debug_parent],
+        parents=[debug_parent, safe_mode_parent],
         help="List all available fitness checks and linter rules",
         description="List all available fitness checks and linter rules",
     )
@@ -1649,11 +1761,31 @@ def _main_impl(argv: list[str] | None = None) -> int:
         help="Output rules list in JSON format to stdout",
     )
 
+    lsp_parser = subparsers.add_parser(
+        "lsp",
+        parents=[debug_parent, safe_mode_parent],
+        help="Start Language Server Protocol (LSP) server over stdio",
+        description="Start Language Server Protocol (LSP) server over stdio",
+    )
+    lsp_parser.add_argument(
+        "--project",
+        "-p",
+        type=Path,
+        default=None,
+        help="Project root directory (default: workspace root from LSP initialize or cwd)",
+    )
+    lsp_parser.add_argument(
+        "--stdio",
+        action="store_true",
+        default=True,
+        help="Communicate over standard input/output (default)",
+    )
+
     help_parser = subparsers.add_parser("help", parents=[debug_parent], help="Show help details for a command")
     help_parser.add_argument(
         "subcommand",
         nargs="?",
-        choices=["lint", "check", "health", "info", "stats", "docs", "init", "action", "explain", "rules"],
+        choices=["lint", "check", "health", "info", "stats", "docs", "init", "action", "explain", "rules", "lsp"],
         help="Specific command to get help for",
     )
 
@@ -1664,6 +1796,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
         args_list = ["explain", *[a for a in args_list[1:] if a != "for"]]
 
     args = parser.parse_args(args_list)
+
+    safe_mode = is_safe_mode(getattr(args, "safe_mode", None))
+    apply_safe_mode(safe_mode)
 
     is_debug = is_debug_enabled(args)
     setup_cli_logging(debug=is_debug)
@@ -1693,9 +1828,21 @@ def _main_impl(argv: list[str] | None = None) -> int:
             explain_parser.print_help()
         elif args.subcommand == "rules":
             rules_parser.print_help()
+        elif args.subcommand == "lsp":
+            lsp_parser.print_help()
         else:
             parser.print_help()
         return 0
+
+    if args.command == "lsp":
+        from tff.lsp.server import serve_stdio
+
+        lsp_proj = getattr(args, "project", None)
+        lsp_safe = getattr(args, "safe_mode", None)
+        return serve_stdio(
+            project_root=Path(lsp_proj).resolve() if lsp_proj is not None else None,
+            safe_mode=lsp_safe,
+        )
 
     if args.command in ("explain", "rules"):
         rule_arg = getattr(args, "rule", None)
@@ -1737,8 +1884,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
     args.project = project_roots[0]
     project_root = project_roots[0]
 
-    # Register target projects' virtualenv site-packages if present
-    target_site_packages = _inject_target_venv(project_roots)
+    # Register target projects' virtualenv site-packages if present (disabled in --safe-mode)
+    safe_mode_active = is_safe_mode(getattr(args, "safe_mode", None))
+    target_site_packages = [] if safe_mode_active else _inject_target_venv(project_roots)
 
     if args.command == "info":
         # Run info command: show diagnostics
@@ -1867,10 +2015,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
             ver_table.add_row(
                 "  [bold]dataform integration[/bold]", f"{tff_ver_display} [dim](core)[/dim]"
             )
+            ver_table.add_row(
+                "  [bold]bruin integration[/bold]", f"{tff_ver_display} [dim](core)[/dim]"
+            )
             from tff.core.adapter import get_available_providers
 
             for prov in get_available_providers():
-                if prov not in ("dbt", "sqlmesh", "dataform"):
+                if prov not in ("dbt", "sqlmesh", "dataform", "bruin"):
                     ver_table.add_row(
                         f"  [bold]{prov} integration[/bold]", "[bold blue]plugin[/bold blue]"
                     )
@@ -1919,6 +2070,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     "tff-core": tff_ver,
                     "dbt": "core",
                     "dataform": "core",
+                    "bruin": "core",
                     "sqlmesh": (
                         sqlmesh_ver
                         if sqlmesh_ver
@@ -1927,7 +2079,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     **{
                         p: "plugin"
                         for p in get_available_providers()
-                        if p not in ("dbt", "sqlmesh", "dataform")
+                        if p not in ("dbt", "sqlmesh", "dataform", "bruin")
                     },
                 }
             print(json.dumps(info_payload, indent=2))
@@ -2107,6 +2259,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
             docs_kwargs["workers"] = args.workers
         if getattr(args, "chunk_size", None) is not None:
             docs_kwargs["chunk_size"] = args.chunk_size
+        if getattr(args, "offline", False):
+            docs_kwargs["offline"] = True
+        if getattr(args, "assets_dir", None) is not None:
+            docs_kwargs["assets_dir"] = args.assets_dir
         if getattr(args, "no_cache", False):
             os.environ["TFF_NO_CACHE"] = "1"
             logger.debug("AST caching disabled via --no-cache")
@@ -2132,10 +2288,17 @@ def _main_impl(argv: list[str] | None = None) -> int:
         project_root = args.project.resolve()
         target_path = project_root / "fitness_functions.yaml"
         file_existed = target_path.exists()
+        requested_preset = getattr(args, "preset", None)
+        if requested_preset is None and getattr(args, "detect", False):
+            requested_preset = detect_layer_preset(project_root)
         try:
-            init_fitness_config(project_root, force=getattr(args, "force", False))
+            init_kwargs: dict[str, Any] = {"force": getattr(args, "force", False)}
+            if requested_preset is not None:
+                init_kwargs["preset"] = requested_preset
+            init_fitness_config(project_root, **init_kwargs)
             action = "Overwrote" if file_existed else "Created"
-            print(f"{action} {target_path.name} in {project_root}")
+            preset_note = f" (preset: {requested_preset})" if requested_preset else ""
+            print(f"{action} {target_path.name} in {project_root}{preset_note}")
             return 0
         except FileExistsError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -2328,14 +2491,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 call_kwargs["scoped_models"] = scoped_models
             chunk_size = getattr(args, "chunk_size", None)
             if chunk_size is not None:
-                import inspect
-
-                sig = inspect.signature(adapter.run_checks)
-                if "chunk_size" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    call_kwargs["chunk_size"] = chunk_size
-            return adapter.run_checks(**call_kwargs)
+                call_kwargs["chunk_size"] = chunk_size
+            return call_adapter_run_checks(adapter, **call_kwargs)
 
         is_interactive = (
             sys.stderr.isatty()
@@ -2348,7 +2505,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         import time
 
         start_time = time.perf_counter()
-        if is_git_scoped and len(scoped_models) == 0:  # type: ignore[arg-type]
+        if is_git_scoped and scoped_models is not None and len(scoped_models) == 0:
             findings = []
             models_checked = 0
             executed_checks = checks or []
@@ -2384,11 +2541,24 @@ def _main_impl(argv: list[str] | None = None) -> int:
         if args.command in ("lint", "check") and getattr(args, "fix", False) and findings:
             if models is None:
                 try:
-                    models = adapter.load_models(
-                        project_root=project_roots,
-                        dialect=args.dialect,
-                        manifest_path=manifest_path,
-                    )
+                    if is_interactive:
+                        from tff.core.spinner import get_status
+
+                        with get_status(
+                            f"Loading models for autofix with {adapter.provider_name}...",
+                            console=Console(stderr=True),
+                        ):
+                            models = adapter.load_models(
+                                project_root=project_roots,
+                                dialect=args.dialect,
+                                manifest_path=manifest_path,
+                            )
+                    else:
+                        models = adapter.load_models(
+                            project_root=project_roots,
+                            dialect=args.dialect,
+                            manifest_path=manifest_path,
+                        )
                 except Exception as e:
                     models = {}
                     print(
@@ -2398,7 +2568,30 @@ def _main_impl(argv: list[str] | None = None) -> int:
             if models:
                 from tff.core.autofix import apply_autofixes
 
-                fix_logs = apply_autofixes(project_roots, adapter, findings, models, config=config)
+                if is_interactive:
+                    from tff.core.spinner import get_progress
+
+                    with get_progress(console=Console(stderr=True)) as progress:
+                        task = progress.add_task("Applying auto-fixes...", total=None)
+
+                        def _on_fix_progress(abs_path: Path, current: int, total: int) -> None:
+                            progress.update(
+                                task,
+                                total=total,
+                                completed=current,
+                                description=f"Applying auto-fixes ({abs_path.name})...",
+                            )
+
+                        fix_logs = apply_autofixes(
+                            project_roots,
+                            adapter,
+                            findings,
+                            models,
+                            config=config,
+                            on_progress=_on_fix_progress,
+                        )
+                else:
+                    fix_logs = apply_autofixes(project_roots, adapter, findings, models, config=config)
                 if fix_logs:
                     if not args.json:
                         console = Console(stderr=True)
@@ -2466,11 +2659,21 @@ def _main_impl(argv: list[str] | None = None) -> int:
             # Determine whether and where to emit GitHub Actions workflow command annotations
             is_github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
             github_annotations_requested = getattr(args, "github_annotations", False)
+            annotations_errors_only = (
+                getattr(args, "annotations_level", "all") == "errors-only"
+            )
+            max_annotations_per_file = getattr(args, "max_annotations_per_file", None)
 
             if output_format == "github":
                 # Pure annotations mode directly to stdout (no tables or banners)
                 if findings:
-                    emit_github_annotations(findings, project_root=project_root, stream=sys.stdout)
+                    emit_github_annotations(
+                        findings,
+                        project_root=project_root,
+                        stream=sys.stdout,
+                        max_annotations_per_file=max_annotations_per_file,
+                        errors_only=annotations_errors_only,
+                    )
                 passed = json_data["passed"]
                 return 0 if passed else 1
 
@@ -2478,10 +2681,22 @@ def _main_impl(argv: list[str] | None = None) -> int:
             # For structured formats (sarif/json): if explicitly requested, route to stderr to keep stdout JSON clean
             if output_format == "text":
                 if (github_annotations_requested or is_github_actions) and findings:
-                    emit_github_annotations(findings, project_root=project_root, stream=sys.stdout)
+                    emit_github_annotations(
+                        findings,
+                        project_root=project_root,
+                        stream=sys.stdout,
+                        max_annotations_per_file=max_annotations_per_file,
+                        errors_only=annotations_errors_only,
+                    )
             elif output_format in ("sarif", "json"):
                 if github_annotations_requested and findings:
-                    emit_github_annotations(findings, project_root=project_root, stream=sys.stderr)
+                    emit_github_annotations(
+                        findings,
+                        project_root=project_root,
+                        stream=sys.stderr,
+                        max_annotations_per_file=max_annotations_per_file,
+                        errors_only=annotations_errors_only,
+                    )
 
             if output_format == "sarif":
                 sarif_data = generate_sarif_report(
@@ -2603,6 +2818,7 @@ def _is_debug_requested(argv: list[str] | None = None) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     orig_tff_no_cache = os.environ.get("TFF_NO_CACHE")
+    orig_safe_mode_state = apply_safe_mode(is_safe_mode())
     console = Console(stderr=True)
     debug = _is_debug_requested(argv)
     try:
@@ -2630,6 +2846,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.pop("TFF_NO_CACHE", None)
         else:
             os.environ["TFF_NO_CACHE"] = orig_tff_no_cache
+        restore_safe_mode(orig_safe_mode_state)
 
 
 

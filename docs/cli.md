@@ -20,22 +20,23 @@ The CLI provides the following subcommands:
 | [`tff help`](#10-tff-help) | Displays help and usage information for commands | Exploring command arguments and syntax |
 | [`tff explain`](#11-tff-explain-tff-rules) | Displays in-terminal rule docs, rationale, and remediation | Understanding rules, learning how to fix violations |
 | [`tff rules`](#11-tff-explain-tff-rules) | Lists all available fitness checks and descriptions | Exploring rule catalog and default severities |
+| [`tff lsp`](#15-tff-lsp-vs-code-integration) | Runs the stdio JSON-RPC Language Server | Live IDE diagnostics in VS Code, Neovim, Helix, Zed |
 
 ---
 
 ## 2. Global Conventions & Defaults
 
 * **Zero-Config Fallback**: If no `fitness_functions.yaml` is present, tff automatically infers standard architectural layer conventions (`staging` &rarr; `intermediate` &rarr; `core` &rarr; `marts`) and runs all baseline rules.
-* **Auto-Discovery**: tff automatically detects the project engine (`dbt`, `SQLMesh`, or `Dataform`) by inspecting configuration files (with content verification to eliminate false positives on generic `config.py` or `config.yaml`), falling back to `models/` syntax inspection, or respecting declarative `provider:` in `fitness_functions.yaml`.
+* **Auto-Discovery**: tff automatically detects the project engine (`dbt`, `SQLMesh`, `Dataform`, or `Bruin`) by inspecting configuration files (with content verification to eliminate false positives on generic `config.py` or `config.yaml`), falling back to `models/` / `assets/` syntax inspection, or respecting declarative `provider:` in `fitness_functions.yaml`.
 * **Parallel Execution**: AST parsing, duplicate CTE fingerprinting, and model rule checks execute across a worker pool in parallel (`--workers`, `TFF_WORKERS`, or `workers:` in config). Worker tasks are dynamically batched to minimize `ThreadPoolExecutor` scheduling overhead (configurable via `TFF_CHUNK_SIZE`).
 * **Persistent AST Caching**: Precomputed ASTs are persistently cached under `.tff_cache/ast` keyed by SQLGlot version, SQL dialect, and SQL SHA-256 hash for sub-second repeat runs. Disable with `--no-cache` or clear with `--clear-cache`.
 * **Local Run Logging**: Executions of `tff lint` and `tff health` automatically save run metrics to `.tff_logs/` in JSON format (retained for 60 days). Disable anytime with `--no-log` or `export TFF_NO_LOG=1`.
 * **Debug Logging**: Inspect internal operations and troubleshoot pipeline detection, AST caching, and check execution by passing `--debug` (e.g. `tff --debug lint` or `tff lint --debug`) or setting `export TFF_DEBUG=1`.
 * **Exit Codes**:
-  * `0`: Success (all checks passed, health score at or above threshold).
-  * `1`: Quality failure (violations found at or above fail-level, or health score below threshold) or runtime error.
-  * `2`: CLI usage or argument parsing error.
-  * `130`: Execution aborted by user (`Ctrl+C` / `SIGINT`).
+    * `0`: Success (all checks passed, health score at or above threshold).
+    * `1`: Quality failure (violations found at or above fail-level, or health score below threshold) or runtime error.
+    * `2`: CLI usage or argument parsing error.
+    * `130`: Execution aborted by user (`Ctrl+C` / `SIGINT`).
 
 ---
 
@@ -55,16 +56,18 @@ tff check [options]
 | :--- | :--- | :--- | :--- |
 | `--project PATH`, `-p PATH` | Directory Path | `.` (current dir) | Project root directory (can be specified multiple times for multi-repo projects). |
 | `--config PATH` | File Path | `fitness_functions.yaml` | Path to fitness functions config (relative to project root). |
-| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform` | `auto` | Pipeline engine provider (auto-detected if omitted). |
+| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform`, `bruin` | `auto` | Pipeline engine provider (auto-detected if omitted). |
 | `--checks CHECKS` | Comma-separated string | (all enabled) | Specific checks to run (e.g. `layer_integrity,ban_select_star`). |
 | `--fail-level` | `error`, `warning` | `error` | Exit with code `1` if findings at or above this severity exist. |
 | `--group-by` | `model`, `connascence` | `model` | How to group violations in the console report. |
 | `--dialect DIALECT` | String | (auto-inferred) | SQL dialect of models (e.g. `duckdb`, `snowflake`, `bigquery`). |
-| `--manifest PATH` | File Path | (auto-discovered) | Path to precompiled manifest (dbt `manifest.json` or Dataform `compilation_result.json`). |
-| `--fix` | Flag | `false` | Automatically fix safe violations (synchronizes SQLMesh and Dataform model name declarations with source file stems). |
+| `--manifest PATH` | File Path | (auto-discovered) | Path to precompiled manifest (dbt `manifest.json`, Dataform `compilation_result.json`, or Bruin `bruin internal parse-pipeline` JSON). |
+| `--fix` | Flag | `false` | Automatically fix safe violations (synchronizes SQLMesh, Dataform, and Bruin model/asset name declarations with source file stems). |
 | `--format` | `text`, `json`, `sarif`, `github` | `text` | Output format to stdout. |
 | `--json` | Flag | `false` | Shorthand for `--format json`. |
 | `--github-annotations` | Flag | (auto if CI) | Emit GitHub Actions workflow commands (`::error` / `::warning`) to stderr. |
+| `--annotations-level` | `all`, `errors-only` | `all` | Filter emitted GitHub Actions annotations by severity (`errors-only` suppresses warning annotations). |
+| `--max-annotations-per-file` | Positive Integer | (unlimited) | Maximum number of GitHub Actions annotations to emit per file. |
 | `--junit-xml PATH` | File Path | (none) | Write JUnit XML test report for CI results tabs (GitLab, Azure DevOps, Bitbucket). |
 | `--workers NUM` | Integer | (auto / CPU count) | Number of worker processes for parallel model loading, AST parsing, and CTE analysis (or set `TFF_WORKERS`). Task chunk size for rule evaluation can be tuned via `--chunk-size` or `TFF_CHUNK_SIZE`. |
 | `--chunk-size NUM` | Integer | (dynamic / `TFF_CHUNK_SIZE`) | Chunk size of models per thread worker during parallel rule execution. |
@@ -73,6 +76,8 @@ tff check [options]
 | `--no-cache` | Flag | `false` | Disable disk-based AST caching in `.tff_cache/`. |
 | `--clear-cache` | Flag | `false` | Clear the persistent `.tff_cache/` directory before running. |
 | `--no-log` | Flag | `false` | Disable writing execution logs to `.tff_logs/lint/`. |
+| `--safe-mode`, `--no-plugins` | Flag | `false` | Block local Python `plugins`, SQLMesh `linter/*.py` / `config.py`, target `.venv` injection, and CLI subprocesses (or set `TFF_SAFE_MODE=1`). |
+| `--no-safe-mode` | Flag | `false` | Explicitly allow local Python plugins and subprocesses (overrides `TFF_SAFE_MODE`). |
 | `--debug` | Flag | `false` | Enable verbose debug logging output to stderr. |
 
 ### Examples
@@ -100,6 +105,9 @@ tff lint --format sarif > results.sarif
 
 # Export JUnit XML for GitLab CI or Azure DevOps
 tff lint --junit-xml reports/junit.xml
+
+# Emit error-only GitHub Actions annotations, capped at 3 per file
+tff lint --github-annotations --annotations-level errors-only --max-annotations-per-file 3
 ```
 
 ---
@@ -118,7 +126,7 @@ tff health [options]
 | :--- | :--- | :--- | :--- |
 | `--project PATH`, `-p PATH` | Directory Path | `.` (current dir) | Project root directory (can be specified multiple times for multi-repo projects). |
 | `--config PATH` | File Path | `fitness_functions.yaml` | Path to fitness functions config (relative to project root). |
-| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform` | `auto` | Pipeline engine provider. |
+| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform`, `bruin` | `auto` | Pipeline engine provider. |
 | `--fail-under SCORE` | Float (`0.0` - `100.0`) | `0.0` | Exit with code `1` if overall health score is below this threshold. |
 | `--scope PREFIX [...]`| String (one or more) | (entire project) | Restrict evaluation to models starting with given path prefixes. |
 | `--group-by` | `connascence`, `domain` | `connascence` | Group breakdown by connascence category or domain folder. |
@@ -171,17 +179,21 @@ tff action [options]
 | Option | Type / Choices | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--project PATH`, `-p PATH` | Directory Path | `.` | Project root directory (can be specified multiple times for multi-repo projects). |
-| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform` | `auto` | Pipeline engine provider. |
+| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform`, `bruin` | `auto` | Pipeline engine provider. |
 | `--fail-under SCORE` | Float (`0.0` - `100.0`) | `0.0` | Minimum overall health score required to pass. |
 | `--fail-level` | `error`, `warning` | `error` | Failure severity level triggering exit code `1`. |
 | `--only-changed` | Flag | `false` | Only gate and report violations for models/files modified in this PR. |
+| `--delta-only`, `--delta` | Flag | `false` | Delta mode: only gate, annotate, and report violations newly introduced vs base branch/manifest. |
 | `--comment-pr {true,false}` | String | `false` | Create or update idempotent PR summary comment on GitHub. |
 | `--github-token TOKEN` | String | `$GITHUB_TOKEN` | GitHub API token for PR comments. |
 | `--base-ref REF` | String | (auto-detected) | Base branch reference to compare health score against (e.g. `main`). |
 | `--base-manifest PATH` | File Path | (none) | Path to precompiled baseline manifest for base branch comparison (e.g. dbt Cloud production manifest). |
-| `--manifest PATH` | File Path | (none) | Path to precompiled manifest or Dataform `compilation_result.json`. |
+| `--manifest PATH` | File Path | (none) | Path to precompiled manifest (dbt `manifest.json`, Dataform `compilation_result.json`, or Bruin `bruin internal parse-pipeline` JSON). |
 | `--diff-against-base` / `--no-diff-against-base` | Flag | `true` | Compute health score diff vs target branch in temporary worktree. |
 | `--annotations` / `--no-annotations` | Flag | `true` | Emit GitHub Actions workflow command annotations. |
+| `--annotations-level` | `all`, `errors-only` | `all` | Filter emitted GitHub Actions annotations by severity. |
+| `--max-annotations-per-file` | Positive Integer | (unlimited) | Maximum number of GitHub Actions annotations to emit per file. |
+| `--compact-ledger` / `--no-compact-ledger` | Flag | `true` | Group PR comment ledger rows by model and rule (`(N×)` summary rows) or render every row ungrouped. |
 | `--pr-number NUM` | Integer | (auto-detected) | Pull request number (auto-inferred from `$GITHUB_EVENT_PATH`). |
 | `--repo OWNER/REPO` | String | (auto-detected) | GitHub repository full name (auto-inferred from `$GITHUB_REPOSITORY`). |
 | `--workers NUM` | Integer | (auto / CPU count) | Number of worker processes for parallel model loading and AST parsing. |
@@ -200,6 +212,12 @@ tff action --base-ref main --only-changed --fail-under 85
 
 # Multi-project workspace execution
 tff action -p packages/proj1 -p packages/proj2 --base-ref main
+
+# Delta mode: gate only newly introduced violations vs main with error-only annotations (max 3 per file)
+tff action --base-ref main --delta-only --annotations-level errors-only --max-annotations-per-file 3
+
+# Post PR summary comment with ungrouped violation rows
+tff action --base-ref main --comment-pr true --no-compact-ledger
 ```
 
 ---
@@ -219,12 +237,14 @@ tff docs [options]
 | `--project PATH`, `-p PATH` | Directory Path | `.` (current dir) | Project root directory (can be specified multiple times for multi-repo projects). |
 | `--output PATH`, `-o` | File Path | `tff_report.html` | Destination path for generated HTML file. |
 | `--config PATH` | File Path | `fitness_functions.yaml` | Path to fitness functions config. |
-| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform` | `auto` | Pipeline engine provider. |
+| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform`, `bruin` | `auto` | Pipeline engine provider. |
 | `--dialect DIALECT` | String | (auto-inferred) | SQL dialect of models. |
 | `--manifest PATH` | File Path | (auto-discovered) | Path to precompiled manifest. |
 | `--workers NUM` | Integer | (auto / CPU count) | Number of worker processes for parallel model loading and AST parsing. |
 | `--chunk-size NUM` | Integer | (dynamic / `TFF_CHUNK_SIZE`) | Chunk size of models per thread worker during parallel rule execution. |
 | `--no-log` | Flag | `false` | Disable writing execution logs. |
+| `--offline`, `--standalone` | Flag | `false` | Generate self-contained HTML report with inlined vendor assets (no external CDN requests) for air-gapped/offline environments. |
+| `--assets-dir PATH` | Directory Path | (bundled templates) | Directory containing custom vendor assets to inline for offline mode. |
 | `--debug` | Flag | `false` | Enable verbose debug logging output to stderr. |
 
 ### Examples
@@ -252,6 +272,8 @@ tff init [options]
 | Option | Type / Choices | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--project PATH` | Directory Path | `.` | Project root directory. |
+| `--preset NAME` | `default`, `dbt-standard`, `medallion`, `kimball`, `domain-driven` | `default` | Layer hierarchy preset to scaffold. |
+| `--detect` | Flag | `false` | Auto-detect the closest layer preset from model directories and naming prefixes. |
 | `--force`, `-f` | Flag | `false` | Overwrite existing `fitness_functions.yaml` if one already exists. |
 | `--debug` | Flag | `false` | Enable verbose debug logging output to stderr. |
 
@@ -260,6 +282,12 @@ tff init [options]
 ```bash
 # Scaffold initial configuration
 tff init
+
+# Scaffold using a medallion (bronze -> silver -> gold) preset
+tff init --preset medallion
+
+# Auto-detect the closest convention preset from your repository layout
+tff init --detect
 
 # Overwrite existing configuration
 tff init --force
@@ -313,7 +341,7 @@ tff info [options]
 | :--- | :--- | :--- | :--- |
 | `--project PATH`, `-p PATH` | Directory Path | `.` (current dir) | Project root directory (can be specified multiple times for multi-repo projects). |
 | `--config PATH` | File Path | `fitness_functions.yaml` | Path to fitness functions config. |
-| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform` | `auto` | Pipeline engine provider. |
+| `--provider` | `auto`, `dbt`, `sqlmesh`, `dataform`, `bruin` | `auto` | Pipeline engine provider. |
 | `--all-adapters`, `--all` | Flag | `false` | Display compatibility and version info for all supported adapters. |
 | `--json` | Flag | `false` | Output configuration and environment information in JSON format to stdout. |
 | `--debug` | Flag | `false` | Enable verbose debug logging output to stderr. |
@@ -401,9 +429,16 @@ tff explain sqlcomplexity --model stg_orders --json
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--model`, `-m` | String | (none) | Model name or SQL file path to inspect for decision points and complexity metrics. |
-| `--project`, `-p` | Path | `.` | Root directory of the dbt/SQLMesh project. |
+| `--project`, `-p` | Path | `.` | Root directory of the dbt, SQLMesh, Dataform, or Bruin project. |
 | `--config`, `-c` | Path | (none) | Path to fitness functions config file (`tff.yaml`). |
 | `--dialect` | String | `duckdb` | SQL dialect for parsing (e.g. `duckdb`, `snowflake`, `bigquery`, `postgres`). |
+
+The decision points breakdown classifies each cyclomatic point by its kind:
+
+* `CASE (simple)`: A simple categorical value-mapping `CASE` statement (counts as 1 decision point regardless of branch count).
+* `WHEN`: An individual branching condition in a searched `CASE` expression.
+* `IF`: A standalone `IF(...)` conditional function.
+* `WHERE AND` / `WHERE OR`: Boolean compound filter operators inside a `WHERE` clause.
 
 
 ---
@@ -428,6 +463,7 @@ tff provides human-readable diagnostic reporting to prevent raw stack traces dur
 
 ### Diagnostic Blocks
 When domain errors occur (e.g. invalid configuration syntax, missing manifest files, or model resolution errors), tff outputs a structured 3-part diagnostic block strictly to `stderr`:
+
 1. **Error Summary**: What went wrong (`✖ Error: ...`).
 2. **Context Metadata**: Bulleted contextual metadata such as `• Model:`, `• Path:`, `• Rule:`, and `• Provider:`.
 3. **Remediation Hint**: Actionable steps to resolve the issue (`• Hint: ...`).
@@ -443,32 +479,32 @@ All error diagnostics, warnings, and progress indicators are routed exclusively 
 When evaluating rules across large repositories, individual models may encounter unhandled execution errors (for example, syntax errors in unparseable SQL, AST parsing exceptions, or bugs inside custom plugin rules). Rather than terminating the entire linting run and losing visibility into the rest of the project, tff isolates failures to the affected model:
 
 1. **Diagnostic Finding Representation**:
-   * The failure is recorded as an isolated diagnostic finding with check ID `rule_execution_error` and severity `error`.
-   * **Distinction from Quality Violations**: A `rule_execution_error` does not represent a failure to comply with architectural fitness functions (such as naming conventions or layer boundaries). It indicates that the rule or check could not be evaluated for that model.
+    * The failure is recorded as an isolated diagnostic finding with check ID `rule_execution_error` and severity `error`.
+    * **Distinction from Quality Violations**: A `rule_execution_error` does not represent a failure to comply with architectural fitness functions (such as naming conventions or layer boundaries). It indicates that the rule or check could not be evaluated for that model.
 2. **Surfacing in CLI Summary & Ledger**:
-   * Appears in the architectural audit ledger with status `ERR`, check `rule_execution_error`, category `[Execution Errors]`, and the underlying exception message:
-     ```text
-     STATUS  LOCATION                                 RULE                  COUPLING
-     ─────────────────────────────────────────────────────────────────────────────────────────────
-     ERR     models/marts/orders.sql                  rule_execution_error  [Execution Errors]
-             ! Rule 'ban_select_star' failed to evaluate: Syntax error near 'QUALIFY' at line 14
-     ```
-   * Appears in the summary table with the count of models encountering execution failures.
+    * Appears in the architectural audit ledger with status `ERR`, check `rule_execution_error`, category `[Execution Errors]`, and the underlying exception message:
+      ```text
+      STATUS  LOCATION                                 RULE                  COUPLING
+      ─────────────────────────────────────────────────────────────────────────────────────────────
+      ERR     models/marts/orders.sql                  rule_execution_error  [Execution Errors]
+              ! Rule 'ban_select_star' failed to evaluate: Syntax error near 'QUALIFY' at line 14
+      ```
+    * Appears in the summary table with the count of models encountering execution failures.
 3. **CI Pipelines & Exit Codes**:
-   * Because `rule_execution_error` carries severity `error`, commands such as `tff lint` and `tff check` exit with a non-zero code (`1`) by default (`--fail-level error`).
-   * This ensures broken or un-evaluated models block CI merges rather than silently succeeding.
+    * Because `rule_execution_error` carries severity `error`, commands such as `tff lint` and `tff check` exit with a non-zero code (`1`) by default (`--fail-level error`).
+    * This ensures broken or un-evaluated models block CI merges rather than silently succeeding.
 4. **Structured CI Reports**:
-   * **SARIF (`--format sarif`)**: Recorded under rule ID `rule_execution_error` with `level: "error"` and the model's file location, creating actionable GitHub Code Scanning alerts.
-   * **GitHub Actions Annotations (`--format github` or `--github-annotations`)**: Emits `::error file=...::Rule '...' failed to evaluate: ...` annotations directly on the model in PR diffs.
-   * **JUnit XML (`--junit-xml`)**: Surfaces as a failed test case in standard CI test tabs.
+    * **SARIF (`--format sarif`)**: Recorded under rule ID `rule_execution_error` with `level: "error"` and the model's file location, creating actionable GitHub Code Scanning alerts.
+    * **GitHub Actions Annotations (`--format github` or `--github-annotations`)**: Emits `::error file=...::Rule '...' failed to evaluate: ...` annotations directly on the model in PR diffs.
+    * **JUnit XML (`--junit-xml`)**: Surfaces as a failed test case in standard CI test tabs.
 5. **Impact on Health Scores (`tff health`)**:
-   * Grouped under the `Execution Errors` category in diagnostic breakdowns.
-   * Because `rule_execution_error` represents an evaluation/infrastructure failure rather than a configured quality metric, its category score is not factored into or penalized against the architectural health score percentage (which measures fitness function conformance).
+    * Grouped under the `Execution Errors` category in diagnostic breakdowns.
+    * Because `rule_execution_error` represents an evaluation/infrastructure failure rather than a configured quality metric, its category score is not factored into or penalized against the architectural health score percentage (which measures fitness function conformance).
 6. **Troubleshooting**:
-   * Run with `--debug` or set `export TFF_DEBUG=1` to view the complete Python traceback and internal error context:
-     ```bash
-     tff lint --debug
-     ```
+    * Run with `--debug` or set `export TFF_DEBUG=1` to view the complete Python traceback and internal error context:
+      ```bash
+      tff lint --debug
+      ```
 
 ---
 
@@ -504,4 +540,35 @@ When evaluating model-level rules across large repositories (>1,000 models), cre
   tff lint
   ```
   To evaluate models individually without batching, set `TFF_CHUNK_SIZE=1`.
+
+---
+
+## 15. `tff lsp` & VS Code Integration
+
+Starts a zero-dependency Language Server Protocol (LSP) server over stdio so editors highlight coupling, `SELECT *`, join type parity, and duplicate CTE findings with line/column spans as you edit or save SQL files.
+
+```bash
+tff lsp --stdio --project /path/to/your/project
+```
+
+* `--project`, `-p PATH`: Workspace root override (defaults to `rootUri`/`rootPath` sent in LSP `initialize`, or current working directory).
+* `--safe-mode` / `--no-plugins`: Disables local Python plugins and compilation subprocesses inside the LSP session.
+* `--stdio`: Standard input/output JSON-RPC transport (enabled by default).
+
+### Installing the VS Code Extension
+
+The thin VS Code client lives in [`editors/vscode/`](https://github.com/tjirab/tff/tree/main/editors/vscode) and can be built and installed locally as a `.vsix` package without a Marketplace account:
+
+```bash
+uv tool install "tff-core[dbt]"   # or pip install "tff-core[dbt]"
+git clone https://github.com/tjirab/tff.git
+cd tff/editors/vscode
+npm install
+npm run compile
+npx --yes @vscode/vsce package
+code --install-extension tff-vscode-0.1.0.vsix
+```
+
+Configure `tff.executablePath` in VS Code Settings if `tff` lives inside a project-specific virtualenv rather than your global `PATH`.
+
 

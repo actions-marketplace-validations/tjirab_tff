@@ -25,6 +25,12 @@ def test_get_git_root_inside_repo() -> None:
     assert (root / ".git").exists()
 
 
+def test_get_git_root_with_file_path() -> None:
+    root = get_git_root(Path(__file__))
+    assert root is not None
+    assert (root / ".git").exists()
+
+
 def test_get_git_root_outside_repo(tmp_path: Path) -> None:
     root = get_git_root(tmp_path)
     assert root is None
@@ -217,6 +223,28 @@ def test_check_definition_run_scoped_models() -> None:
     findings_bad = rule_check.run(models, config, scoped_models={"model_bad"})
     assert len(findings_bad) == 1
     assert findings_bad[0].model == "model_bad"
+
+
+@pytest.mark.parametrize(
+    "model_key,scoped_models,expected_models",
+    [
+        ("analytics.mart_users", {'"analytics"."mart_users"'}, ["analytics.mart_users"]),
+        ("analytics.mart_users", {"catalog.analytics.mart_users"}, ["analytics.mart_users"]),
+        ('"catalog"."analytics"."mart_users"', {"analytics.mart_users"}, ['"catalog"."analytics"."mart_users"']),
+        ("model.pkg.dim_users", {"dim_users"}, ["model.pkg.dim_users"]),
+        ("analytics.mart_users", {"analytics.other_model"}, []),
+    ],
+)
+def test_check_definition_run_scoped_models_normalized(
+    model_key: str,
+    scoped_models: set[str],
+    expected_models: list[str],
+) -> None:
+    rule_check = registry.get("ban_select_star")
+    assert rule_check is not None
+    models = {model_key: _make_model(name=model_key, path="m.sql", dialect="duckdb", query="SELECT * FROM tbl")}
+    findings = rule_check.run(models, FitnessFunctionsConfig(), scoped_models=scoped_models)
+    assert [f.model for f in findings] == expected_models
 
 
 def test_check_definition_run_dag_check_scoped_models() -> None:

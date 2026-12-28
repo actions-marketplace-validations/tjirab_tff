@@ -149,6 +149,15 @@ def read_model_sql(
 
 
 @dataclass
+class ColumnRepresentation:
+    name: str
+    data_type: str = "unknown"
+    description: str | None = None
+    tags: list[str] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ModelRepresentation:
     name: str
     path: str
@@ -156,6 +165,7 @@ class ModelRepresentation:
     is_symbolic: bool = False
     is_external: bool = False
     columns_to_types: dict[str, str] = field(default_factory=dict)
+    columns: dict[str, ColumnRepresentation] = field(default_factory=dict)
     depends_on: set[str] = field(default_factory=set)
     description: str | None = None
     owner: str | None = None
@@ -165,12 +175,23 @@ class ModelRepresentation:
     query: str | None = None
     raw_code: str | None = None
     materialized: str | None = None
-    expression: sqlglot.expressions.Expression | None = field(default=None, repr=False, compare=False)
+    expression: sqlglot.expressions.Expr | None = field(default=None, repr=False, compare=False)
     tags: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+    ignored_rules: set[str] = field(default_factory=set)
     provider: str | None = None
     _ast_parse_attempted: bool = field(default=False, repr=False, compare=False)
-    _raw_ast: sqlglot.expressions.Expression | None = field(default=None, repr=False, compare=False)
+    _raw_ast: sqlglot.expressions.Expr | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.columns:
+            for name, col in self.columns.items():
+                if name not in self.columns_to_types:
+                    self.columns_to_types[name] = col.data_type
+        if self.columns_to_types:
+            for name, dtype in self.columns_to_types.items():
+                if name not in self.columns:
+                    self.columns[name] = ColumnRepresentation(name=name, data_type=dtype)
 
     def get_sql(
         self,
@@ -212,7 +233,7 @@ class ModelRepresentation:
         )
 
     @property
-    def ast(self) -> sqlglot.expressions.Expression | None:
+    def ast(self) -> sqlglot.expressions.Expr | None:
         """Get the cached AST (expression) or parse the query/file if not already cached."""
         if self.expression is not None:
             return self.expression
@@ -224,13 +245,20 @@ class ModelRepresentation:
         if sql is None:
             return None
 
-        # Clean/strip SQLMesh MODEL block and Dataform/Jinja blocks if present
+        # Clean/strip SQLMesh MODEL block, Bruin @bruin block, and Dataform/Jinja blocks if present
         import re
-        from tff.core.utils.jinja import clean_dataform_for_parsing, clean_jinja_for_parsing
+        from tff.core.utils.jinja import (
+            clean_bruin_for_parsing,
+            clean_dataform_for_parsing,
+            clean_jinja_for_parsing,
+        )
 
         cleaned_sql = re.sub(r"^MODEL\s*\(.*?\)\s*;", "", sql, flags=re.DOTALL | re.IGNORECASE).strip()
+        cleaned_sql = clean_bruin_for_parsing(cleaned_sql)
         cleaned_sql = clean_dataform_for_parsing(cleaned_sql)
         cleaned_sql = clean_jinja_for_parsing(cleaned_sql, provider=self.provider)
+        if not cleaned_sql or not cleaned_sql.strip():
+            return None
         try:
             from tff.core.ast_cache import parse_sql_with_cache
 

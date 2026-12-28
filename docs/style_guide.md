@@ -24,6 +24,7 @@ Extraneous iconography and emojis are strictly prohibited across all project sur
 ### Surface Scope
 
 This rule applies universally across:
+
 - Pull Request templates, titles, and descriptions.
 - Documentation, README files, and architectural guides.
 - Git commit messages, branch names, and tags.
@@ -67,6 +68,7 @@ Typography serves as the primary architectural element of the interface.
 ### Monospace Formatting
 
 Use monospace typography for all machine-readable coordinates, identifiers, and executable commands:
+
 - File paths and coordinates: `models/core/users.sql:42:1`
 - Rule identifiers: `banselectstar`, `layer_integrity`, `duplicate_ctes`
 - Commands and flags: `tff check --verbose`, `uv run pytest`
@@ -133,10 +135,10 @@ Documentation and pull requests must communicate with direct, objective, and eco
 1. **Omit Conversational Fluff**: Eliminate greetings, rhetorical questions, and marketing superlatives ("awesome", "supercharged", "magical").
 2. **Active, Declarative Tone**: State what a component does, why it exists, and how to verify it.
 3. **Structured Anatomy**: Every operational document should follow a predictable sequence:
-   - **Specification**: What does this module or pull request achieve?
-   - **Context**: What problem or architectural constraint necessitated it?
-   - **Implementation**: What concrete changes were introduced?
-   - **Verification**: How is correctness validated through automated tests?
+    - **Specification**: What does this module or pull request achieve?
+    - **Context**: What problem or architectural constraint necessitated it?
+    - **Implementation**: What concrete changes were introduced?
+    - **Verification**: How is correctness validated through automated tests?
 
 ---
 

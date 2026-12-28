@@ -318,11 +318,151 @@ class TestProviderDetectionEdgeCases:
         p.write_text("- item1\n- item2\n")
         assert not _is_sqlmesh_yaml_config(p)
 
-    def test_detect_provider_from_models_rglob_os_error(self, tmp_path: Path):
+    @pytest.mark.parametrize("subdir", ["assets", "models"])
+    def test_detect_provider_from_models_walk_os_error(self, tmp_path: Path, subdir: str):
+        (tmp_path / subdir).mkdir()
+        with patch("tff.core.utils.paths.os.walk", side_effect=OSError("Disk error")):
+            assert _detect_provider_from_models(tmp_path) is None
+
+    def test_detect_provider_from_models_assets_skips_vendor_hidden_and_non_files(
+        self, tmp_path: Path
+    ):
+        assets_dir = tmp_path / "assets"
+        (assets_dir / ".venv" / "pkg").mkdir(parents=True)
+        (assets_dir / ".venv" / "pkg" / "ignored.asset.yml").write_text("name: x\n")
+        (assets_dir / "node_modules" / "pkg").mkdir(parents=True)
+        (assets_dir / "node_modules" / "pkg" / "ignored.sql").write_text("/* @bruin @bruin */")
+        (assets_dir / ".hidden").mkdir(parents=True)
+        (assets_dir / ".hidden" / "ignored.r").write_text('"@bruin @bruin"')
+        (assets_dir / "notes.txt").write_text("@bruin")
+        (assets_dir / "plain.sql").write_text("SELECT 1")
+        (assets_dir / "broken.asset.yml").symlink_to(assets_dir / "does_not_exist.yml")
+
+        assert _detect_provider_from_models(tmp_path) is None
+
+    def test_detect_provider_from_models_assets_file_read_os_error_continues(
+        self, tmp_path: Path
+    ):
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        unreadable = assets_dir / "01_unreadable.sql"
+        unreadable.write_text("SELECT 1")
+        (assets_dir / "02_bruin.sql").write_text("/* @bruin @bruin */")
+
+        orig_read_text = Path.read_text
+
+        def selective_read(self: Path, *args, **kwargs):
+            if self == unreadable:
+                raise OSError("Permission denied")
+            return orig_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", autospec=True, side_effect=selective_read):
+            assert _detect_provider_from_models(tmp_path) == "bruin"
+
+    @pytest.mark.parametrize(
+        ("subdir", "filename", "content"),
+        [
+            ("assets", "escape.asset.yml", "name: ext\n"),
+            ("assets", "escape.sql", "/* @bruin @bruin */"),
+            ("models", "escape.sql", "MODEL (name x); SELECT 1"),
+        ],
+    )
+    def test_detect_provider_from_models_rejects_symlink_escape(
+        self, tmp_path: Path, subdir: str, filename: str, content: str
+    ):
+        project, outside = tmp_path / "project", tmp_path / "outside"
+        (project / subdir).mkdir(parents=True)
+        outside.mkdir()
+        target = outside / filename
+        target.write_text(content)
+        (project / subdir / filename).symlink_to(target)
+        assert _detect_provider_from_models(project) is None
+
+    @pytest.mark.parametrize(
+        ("subdir", "filename", "content"),
+        [
+            ("assets", "ext.asset.yml", "name: ext\n"),
+            ("models", "ext.sql", "MODEL (name x); SELECT 1"),
+        ],
+    )
+    def test_detect_provider_from_models_rejects_symlinked_base_dir(
+        self, tmp_path: Path, subdir: str, filename: str, content: str
+    ):
+        project, outside = tmp_path / "project", tmp_path / "outside"
+        project.mkdir()
+        outside.mkdir()
+        (outside / filename).write_text(content)
+        (project / subdir).symlink_to(outside)
+        assert _detect_provider_from_models(project) is None
+
+    @pytest.mark.parametrize(
+        ("subdir", "files", "expected"),
+        [
+            ("assets", {"01_blocked.sql": "SELECT 1", "02_ok.sql": "/* @bruin @bruin */"}, "bruin"),
+            ("models", {"01_ok.sql": "MODEL (name x); SELECT 1", "02_blocked.sql": "SELECT 1"}, "sqlmesh"),
+        ],
+    )
+    def test_detect_provider_from_models_stat_permission_error_continues(
+        self, tmp_path: Path, subdir: str, files: dict[str, str], expected: str
+    ):
+        d = tmp_path / subdir
+        d.mkdir()
+        for name, content in files.items():
+            (d / name).write_text(content)
+        orig_is_file = Path.is_file
+
+        def selective_is_file(self: Path, *args, **kwargs):
+            if self.name.endswith("_blocked.sql"):
+                raise PermissionError("Permission denied")
+            return orig_is_file(self, *args, **kwargs)
+
+        with patch.object(Path, "is_file", autospec=True, side_effect=selective_is_file):
+            assert _detect_provider_from_models(tmp_path) == expected
+
+    def test_detect_provider_from_models_skips_symlink_loop(self, tmp_path: Path):
         models_dir = tmp_path / "models"
         models_dir.mkdir()
-        with patch.object(Path, "rglob", side_effect=OSError("Disk error")):
+        a, b = models_dir / "01_a.sql", models_dir / "01_b.sql"
+        a.symlink_to(b)
+        b.symlink_to(a)
+        (models_dir / "02_ok.sql").write_text("MODEL (name x); SELECT 1")
+        assert _detect_provider_from_models(tmp_path) == "sqlmesh"
+
+    def test_detect_provider_from_models_assets_max_files_limit(self, tmp_path: Path):
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        for i in range(30):
+            (assets_dir / f"a_{i:02d}.sql").write_text("SELECT 1")
+        (assets_dir / "z_bruin.sql").write_text("/* @bruin @bruin */")
+
+        orig_read_text = Path.read_text
+        read_count = 0
+
+        def counting_read(self: Path, *args, **kwargs):
+            nonlocal read_count
+            read_count += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", autospec=True, side_effect=counting_read):
             assert _detect_provider_from_models(tmp_path) is None
+        assert read_count == 30
+
+    def test_detect_provider_from_models_prunes_skip_and_hidden_dirs(self, tmp_path: Path):
+        models_dir = tmp_path / "models"
+        (models_dir / ".venv" / "pkg").mkdir(parents=True)
+        (models_dir / ".venv" / "pkg" / "ignored.sql").write_text("MODEL (name x); SELECT 1")
+        (models_dir / "node_modules" / "pkg").mkdir(parents=True)
+        (models_dir / "node_modules" / "pkg" / "ignored.sql").write_text("MODEL (name y); SELECT 1")
+        (models_dir / ".hidden").mkdir(parents=True)
+        (models_dir / ".hidden" / "ignored.sql").write_text("MODEL (name z); SELECT 1")
+        (models_dir / "notes.txt").write_text("MODEL (name txt); SELECT 1")
+        (models_dir / "broken.sql").symlink_to(models_dir / "does_not_exist.sql")
+
+        assert _detect_provider_from_models(tmp_path) is None
+
+        (models_dir / "stg").mkdir()
+        (models_dir / "stg" / "orders.sql").write_text("select * from {{ ref('src') }}")
+        assert _detect_provider_from_models(tmp_path) == "dbt"
 
     def test_detect_provider_from_models_skips_non_files(self, tmp_path: Path):
         models_dir = tmp_path / "models"

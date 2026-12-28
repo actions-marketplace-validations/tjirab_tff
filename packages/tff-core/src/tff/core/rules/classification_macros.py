@@ -6,13 +6,14 @@ import re
 
 from tff.core.model import ModelRepresentation
 from tff.core.rules.base import Rule, RuleViolation
+from tff.core.utils.jinja import clean_bruin_for_parsing
 from tff.core.utils.paths import get_layer_from_path
 
 MODEL_BLOCK_PATTERN = re.compile(r"^MODEL\s*\(.*?\)\s*;", re.DOTALL | re.IGNORECASE)
 
 
 def strip_model_block(sql: str) -> str:
-    return MODEL_BLOCK_PATTERN.sub("", sql).strip()
+    return clean_bruin_for_parsing(MODEL_BLOCK_PATTERN.sub("", sql))
 
 
 def _case_as_column_pattern(columns: dict[str, str]) -> re.Pattern[str]:
@@ -65,7 +66,7 @@ class ClassificationMacros(Rule):
             return None
 
         sql = model.get_sql(prefer_file=True)
-        if sql is None:
+        if not sql or not sql.strip():
             return None
         sql = strip_model_block(sql)
         violations = find_classification_violations(sql, rule_config.columns)

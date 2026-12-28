@@ -12,7 +12,7 @@ tff is structured to separate the core, adapter-agnostic logic of parsing and ch
 flowchart TD
     subgraph CLI ["CLI & Orchestration"]
         TFF_CLI["Unified tff CLI<br/>(Provider Auto-Detection)"]
-        Legacy_CLI["tff-dbt / tff-sqlmesh / tff-dataform"]
+        Legacy_CLI["Legacy CLIs: tff-dbt / tff-sqlmesh / tff-dataform"]
         Config["fitness_functions.yaml<br/>(FitnessFunctionsConfig)"]
     end
 
@@ -35,6 +35,12 @@ flowchart TD
             DF_Parser["Manifest & AST Parser<br/>(JSON manifest / CLI / .sqlx)"]
             DF_Ad --> DF_Parser
         end
+
+        subgraph BR_Box ["Bruin Adapter (tff.bruin)"]
+            BR_Ad["BruinAdapter"]
+            BR_Parser["Pipeline & Asset Parser<br/>(parse-pipeline JSON / CLI / assets)"]
+            BR_Ad --> BR_Parser
+        end
     end
 
     subgraph Core ["tff.core Engine"]
@@ -56,6 +62,7 @@ flowchart TD
     DBT_Parser -->|"Maps nodes & tests"| Model
     SM_Loader -->|"Maps models & audits"| Model
     DF_Parser -->|"Maps actions & .sqlx"| Model
+    BR_Parser -->|"Maps assets & checks"| Model
 
     Model --> Rules
     Model --> Checks
@@ -71,7 +78,8 @@ flowchart TD
 2. **dbt Adapter (`tff.dbt`)**: Implements `DBTAdapter`. Parses compile-time artifacts (`manifest.json`) and resolves references, schemas, and tests, mapping them into `ModelRepresentation` objects.
 3. **SQLMesh Adapter (`tff.sqlmesh`)**: Implements `SqlmeshAdapter`. Connects directly to SQLMesh contexts, mapping native SQLMesh models into `ModelRepresentation` objects. It also provides `FitnessLoader` to dynamically wrap core rules into native `SqlMeshRule` classes for SQLMesh's built-in linter and CI workflows.
 4. **Dataform Adapter (`tff.dataform`)**: Implements `DataformAdapter`. Ingests Google Cloud Dataform projects via precompiled JSON manifests, CLI compilation (`dataform compile --json`), or direct static `.sqlx` AST parsing.
-5. **Custom Extensions & Adapters**: See the [Extending tff Guide](extending_tff.md) for how to implement proprietary rules, architectural DAG checks, and pipeline adapters.
+5. **Bruin Adapter (`tff.bruin`)**: Implements `BruinAdapter`. Ingests Bruin pipelines via precompiled `bruin internal parse-pipeline` JSON manifests, on-demand CLI introspection, or direct static parsing of `.bruin.yml`, `pipeline.yml`, and `assets/` files (`.sql`, `.py`, `.r`, `.asset.yml`).
+6. **Custom Extensions & Adapters**: See the [Extending tff Guide](extending_tff.md) for how to implement proprietary rules, architectural DAG checks, and pipeline adapters.
 
 
 ---
@@ -82,8 +90,7 @@ flowchart TD
 ├── pyproject.toml              # Root workspace settings
 ├── release-please-config.json  # Release Please configurations
 ├── packages/
-│   ├── tff-core/               # Unified codebase (core, dbt, sqlmesh)
-│   └── sqlmesh-ff/             # Deprecated backward compatibility wrapper
+│   └── tff-core/               # Unified codebase (core, dbt, sqlmesh, dataform, bruin)
 ```
 
 ---
@@ -139,20 +146,20 @@ Tests must be robust, concise, and direct. Contributors and automated agents mus
 ### Core Testing Principles
 
 1. **Pure Core, Thin Shell**:
-   - **Business logic is tested via pure data transformations**: Rules, DAG analyses, AST transformations, and diagnostic collectors must be tested with direct inputs and outputs (native Python dictionaries, lists, or dataclasses).
-   - **Presentation formatters are tested via minimal smoke tests**: Renderers (Rich console tables, ANSI stylers, SARIF formatters, PR comment markdown) should only have focused smoke tests verifying table structure or markup tags.
-   - **Never assert business logic via terminal string scraping**: Do not parse ANSI escape sequences or scrape Rich console terminal output buffers to verify whether a rule triggered, what severity was assigned, or which model was flagged.
+    - **Business logic is tested via pure data transformations**: Rules, DAG analyses, AST transformations, and diagnostic collectors must be tested with direct inputs and outputs (native Python dictionaries, lists, or dataclasses).
+    - **Presentation formatters are tested via minimal smoke tests**: Renderers (Rich console tables, ANSI stylers, SARIF formatters, PR comment markdown) should only have focused smoke tests verifying table structure or markup tags.
+    - **Never assert business logic via terminal string scraping**: Do not parse ANSI escape sequences or scrape Rich console terminal output buffers to verify whether a rule triggered, what severity was assigned, or which model was flagged.
 
 2. **Mandatory Parametrization**:
-   - Permutation and boundary tests must use `@pytest.mark.parametrize`.
-   - Never write dozens of near-identical standalone test functions that vary only by a literal input or expected outcome.
+    - Permutation and boundary tests must use `@pytest.mark.parametrize`.
+    - Never write dozens of near-identical standalone test functions that vary only by a literal input or expected outcome.
 
 3. **Lightweight Test Factories**:
-   - Use shared factory fixtures (`_make_finding`, `_make_model` from `conftest.py`) instead of manually instantiating raw dataclasses or repetitive dictionary fixtures.
-   - Only supply fields relevant to the specific test scenario; allow defaults to handle the rest.
+    - Use shared factory fixtures (`_make_finding`, `_make_model` from `conftest.py`) instead of manually instantiating raw dataclasses or repetitive dictionary fixtures.
+    - Only supply fields relevant to the specific test scenario; allow defaults to handle the rest.
 
 4. **LOC Proportionality (Anti-Bloat)**:
-   - Keep test volume proportional to feature complexity. A 30-line logic change should not generate 250+ lines of redundant test assertions.
+    - Keep test volume proportional to feature complexity. A 30-line logic change should not generate 250+ lines of redundant test assertions.
 
 ---
 
@@ -299,12 +306,12 @@ To keep `tff` focused and reliable as it evolves, all contributions must adhere 
 ### 1. Core Focus vs. Anti-Goals
 * **What tff IS**: A compile-time DAG architecture, coupling, and modularity fitness tool. It enforces layer boundaries, Connascence of Algorithm (duplicate transformation CTEs), domain ownership, and schema contracts.
 * **What tff is NOT**:
-  * **Not a syntax or formatting linter**: Formatting, trailing commas, and keyword case belong to [SQLFluff](https://sqlfluff.com/) or [Ruff](https://astral.sh/ruff).
-  * **Not a runtime data assertion engine**: Row counts, null checks on live tables, and distribution assertions belong to dbt tests, Great Expectations, or Soda.
-  * **Not an orchestrator**: Pipeline scheduling and execution belongs to Airflow, Dagster, or Cosmos.
+    * **Not a syntax or formatting linter**: Formatting, trailing commas, and keyword case belong to [SQLFluff](https://sqlfluff.com/) or [Ruff](https://astral.sh/ruff).
+    * **Not a runtime data assertion engine**: Row counts, null checks on live tables, and distribution assertions belong to dbt tests, Great Expectations, or Soda.
+    * **Not an orchestrator**: Pipeline scheduling and execution belongs to Airflow, Dagster, or Cosmos.
 
 ### 2. Zero-Config First Run
-Any valid dbt, SQLMesh, or Dataform project must yield valuable insights out of the box with `tff check` without requiring manual configuration files. Smart defaults and automatic layer inference (`staging` → `intermediate` → `core` → `marts`) must always work.
+Any valid dbt, SQLMesh, Dataform, or Bruin project must yield valuable insights out of the box with `tff check` without requiring manual configuration files. Smart defaults and automatic layer inference (`staging` → `intermediate` → `core` → `marts`) must always work.
 
 ### 3. Actionability Over Identification
 Checks must never produce vague warnings. Every violation should include actionable remediation instructions (e.g., target layer recommendations, CTE deduplication guidance, or automated fixes via `tff autofix`).
@@ -329,9 +336,10 @@ stateDiagram-v2
 
 ### Pull Request Checklist for New Rules / Checks
 Before submitting a new rule or check:
+
 - [ ] **Architectural Justification**: Does it target DAG coupling, layer violations, or logic duplication?
 - [ ] **False-Positive Ceiling**: Does it exhibit `< 1%` false positives on our corpus benchmark fixtures (`examples/minimal-*` and real-world projects)?
-- [ ] **Engine Parity**: Does it run consistently across dbt, SQLMesh, and Dataform via `tff.core.adapter.PipelineAdapter`?
+- [ ] **Engine Parity**: Does it run consistently across dbt, SQLMesh, Dataform, and Bruin via `tff.core.adapter.PipelineAdapter`?
 - [ ] **Actionable Remediation**: Does the error message or `--explain` provide concrete guidance or an autofix?
 - [ ] **Coverage**: 100% diff test coverage verified via `diff-cover`.
 - [ ] **Test Architecture**: Does the test suite adhere to "Pure Core, Thin Shell" decoupling, use `@pytest.mark.parametrize` for combinatorial cases, and avoid raw boilerplate via test factories?
@@ -340,9 +348,11 @@ Before submitting a new rule or check:
 
 ## Releases & PR Titles
 
-Releases are managed by Google's `release-please` action. 
+Releases are managed by Google's `release-please` action using a single unified SemVer (`vX.Y.Z`) for `tff-core` and the official GitHub Action. On every release, CI publishes `tff-core` to PyPI and automatically updates the floating major GitHub Action tag (e.g., `v1` -> `v1.1.0`).
 
-Your PR titles **must** use the [Conventional Commits](https://www.conventionalcommits.org/) format so that minor/patch versions are calculated correctly:
-* `feat: ...` (bumps minor version, e.g., `0.2.0` $\rightarrow$ `0.3.0`)
-* `fix: ...` (bumps patch version, e.g., `0.2.0` $\rightarrow$ `0.2.1`)
+Your PR titles **must** use the [Conventional Commits](https://www.conventionalcommits.org/) format so that major/minor/patch versions are calculated correctly:
+
+* `feat!: ...` or `BREAKING CHANGE:` footer (bumps major version, e.g., `1.1.0` → `2.0.0`, and advances floating `v2`)
+* `feat: ...` (bumps minor version, e.g., `1.1.0` → `1.2.0`)
+* `fix: ...` (bumps patch version, e.g., `1.1.0` → `1.1.1`)
 * `chore: ...`, `docs: ...`, `test: ...` (non-bumping metadata changes)

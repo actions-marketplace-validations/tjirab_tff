@@ -78,3 +78,106 @@ def test_model_path_relative():
     # Empty / None
     assert model_path_relative(None) is None
     assert model_path_relative({}) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "path", "layer_order", "prefixes", "expected"),
+    [
+        ("stg_orders", "models/finance/stg_orders.sql", None, None, ("staging", "finance")),
+        ("finance.fct_revenue", "models/finance/fct_revenue.sql", None, None, ("marts", "finance")),
+        ("stg_orders", "models/stg_orders.sql", None, None, ("staging", None)),
+        ("brz_orders", "models/bronze/brz_orders.sql", ["bronze", "silver", "gold"], None, ("bronze", "brz_orders")),
+        ("stg_orders", "models/finance/stg_orders.sql", ["bronze", "silver", "gold"], None, (None, None)),
+        ("stg_orders", "models/finance/stg_orders.sql", None, {}, (None, None)),
+    ],
+)
+def test_resolve_layer_and_domain_prefix_fallback(
+    name: str,
+    path: str,
+    layer_order: list[str] | None,
+    prefixes: dict[str, str] | None,
+    expected: tuple[str | None, str | None],
+) -> None:
+    from tff.core.utils.paths import resolve_layer_and_domain
+
+    model = _make_model(name=name, path=path)
+    assert resolve_layer_and_domain(model, layer_order=layer_order, prefixes=prefixes) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "name", "skip_layers", "only_layers", "expected"),
+    [
+        ("models/sources/stg_orders.sql", "stg_orders", ["sources"], None, False),
+        ("models/finance/stg_orders.sql", "stg_orders", ["staging"], None, False),
+        ("models/finance/fct_orders.sql", "fct_orders", ["staging"], ["marts"], True),
+    ],
+)
+def test_should_run_for_model(
+    path: str,
+    name: str,
+    skip_layers: list[str],
+    only_layers: list[str] | None,
+    expected: bool,
+) -> None:
+    from tff.core.config import LayerFilterConfig, LayersConfig
+    from tff.core.utils.paths import should_run_for_model
+
+    rule_cfg = LayerFilterConfig(skip_layers=skip_layers, only_layers=only_layers)
+    model = _make_model(name=name, path=path)
+    assert should_run_for_model(rule_cfg, model, LayersConfig()) is expected
+
+
+def test_iter_pruned_files_filtering_and_guards(tmp_path: Path) -> None:
+    """Verify pruning, sorting, symlink boundary checks, and OS/runtime error guards."""
+    from unittest.mock import patch
+
+    from tff.core.utils.paths import iter_pruned_files
+
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    base = project / "models"
+    outside.mkdir()
+    (outside / "ext.sql").write_text("SELECT 1", encoding="utf-8")
+    for rel in (
+        "b.SQL",
+        "a.sql",
+        "notes.txt",
+        ".venv/skip.sql",
+        "node_modules/skip.sql",
+        ".hidden/skip.sql",
+    ):
+        p = base / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("SELECT 1", encoding="utf-8")
+    (base / "escape.sql").symlink_to(outside / "ext.sql")
+    (base / "broken.sql").symlink_to(base / "missing.sql")
+
+    found = [p.relative_to(base).as_posix() for p in iter_pruned_files(base, (".sql",), project_root=project)]
+    assert found == ["a.sql", "b.SQL"]
+
+    linked_base = project / "linked"
+    linked_base.symlink_to(outside)
+    assert list(iter_pruned_files(linked_base, (".sql",), project_root=project)) == []
+
+    orig_resolve = Path.resolve
+    with patch.object(Path, "resolve", autospec=True, side_effect=OSError("bad resolve")):
+        assert list(iter_pruned_files(base, (".sql",), project_root=project)) == []
+
+    with patch.object(Path, "resolve", autospec=True, side_effect=RuntimeError("loop")):
+        assert list(iter_pruned_files(base, (".sql",), project_root=project)) == []
+
+    with patch("tff.core.utils.paths.os.walk", side_effect=OSError("walk failed")):
+        assert list(iter_pruned_files(base, (".sql",), project_root=project)) == []
+
+    orig_is_file = Path.is_file
+
+    def selective_is_file(self: Path) -> bool:
+        if self.name == "a.sql":
+            raise PermissionError("denied")
+        return orig_is_file(self)
+
+    with (
+        patch.object(Path, "resolve", autospec=True, side_effect=orig_resolve),
+        patch.object(Path, "is_file", autospec=True, side_effect=selective_is_file),
+    ):
+        assert [p.name for p in iter_pruned_files(base, (".sql",))] == ["b.SQL"]
+

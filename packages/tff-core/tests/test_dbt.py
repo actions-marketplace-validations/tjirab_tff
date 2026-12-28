@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from conftest import _make_model
 from tff.dbt.manifest import load_dbt_models
 from tff.dbt.runner import run_all_checks
@@ -179,6 +181,7 @@ def test_run_all_checks(tmp_path: Path):
 
     # 1. Test passing config explicitly
     config = FitnessFunctionsConfig()
+    config.rules.mart_naming.enabled = False
     config.rules.metadata.enabled = True
     config.rules.metadata.owner = True
     config.rules.metadata.description = True  # will violate
@@ -423,6 +426,7 @@ def test_dbt_metadata_checks_coverage(tmp_path: Path):
 
     # Load fitness config with all metadata rules enabled
     config = FitnessFunctionsConfig()
+    config.rules.mart_naming.enabled = False
     config.rules.metadata.enabled = True
     config.rules.metadata.owner = True
     config.rules.metadata.description = True
@@ -455,6 +459,84 @@ def test_dbt_metadata_checks_coverage(tmp_path: Path):
     assert findings_by_model["model_missing_grain"] == ["nomissinggrain"]
     assert findings_by_model["model_missing_not_null"] == ["nomissingnotnull"]
     assert findings_by_model["model_missing_unique"] == ["nomissinguniquevalues"]
+
+
+def test_dbt_custom_table_and_column_metadata_coverage(tmp_path: Path):
+    target_dir = tmp_path / "target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manifest_file = target_dir / "manifest.json"
+
+    models_data = {
+        "model.my_project.model_valid": {
+            "resource_type": "model",
+            "name": "model_valid",
+            "original_file_path": "models/marts/model_valid.sql",
+            "config": {"materialized": "table"},
+            "meta": {"priority": "high"},
+            "columns": {
+                "id": {"data_type": "integer", "tags": ["not_pii"]},
+                "email": {"data_type": "varchar", "tags": ["pii"]},
+            },
+        },
+        "model.my_project.model_missing_priority": {
+            "resource_type": "model",
+            "name": "model_missing_priority",
+            "original_file_path": "models/marts/model_missing_priority.sql",
+            "config": {"materialized": "table"},
+            "meta": {},
+            "columns": {
+                "id": {"data_type": "integer", "tags": ["not_pii"]},
+            },
+        },
+        "model.my_project.model_invalid_column_tag": {
+            "resource_type": "model",
+            "name": "model_invalid_column_tag",
+            "original_file_path": "models/marts/model_invalid_column_tag.sql",
+            "config": {"materialized": "table"},
+            "meta": {"priority": "low"},
+            "columns": {
+                "id": {"data_type": "integer", "tags": ["not_pii"]},
+                "email": {"data_type": "varchar", "tags": []},
+            },
+        },
+    }
+
+    manifest_data = {
+        "nodes": models_data,
+        "sources": {},
+        "metadata": {"adapter_type": "duckdb"},
+    }
+    manifest_file.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    for val in models_data.values():
+        sql_file = tmp_path / val["original_file_path"]
+        sql_file.parent.mkdir(parents=True, exist_ok=True)
+        sql_file.write_text("select 1", encoding="utf-8")
+
+    config = FitnessFunctionsConfig()
+    config.rules.mart_naming.enabled = False
+    config.rules.metadata.enabled = True
+    config.rules.metadata.owner = False
+    config.rules.metadata.description = False
+    config.rules.metadata.grain = False
+    config.rules.metadata.not_null = False
+    config.rules.metadata.unique_values = False
+    config.rules.metadata.table = {"priority": True}
+    config.rules.metadata.column = {"tag": ["pii", "not_pii"]}
+
+    findings, models_checked, _ = run_all_checks(
+        project_root=tmp_path,
+        config=config,
+    )
+    assert models_checked == 3
+
+    findings_by_model: dict[str, list[str]] = {}
+    for f in findings:
+        findings_by_model.setdefault(f.model, []).append(f.check)
+
+    assert "model_valid" not in findings_by_model
+    assert findings_by_model["model_missing_priority"] == ["nomissingtablemetadata"]
+    assert findings_by_model["model_invalid_column_tag"] == ["nomissingcolumnmetadata"]
 
 
 def test_example_minimal_dbt_project_zero_config():
@@ -1301,6 +1383,54 @@ def test_load_dbt_models_coverage_edge_cases(tmp_path: Path):
 
     # Verify reciprocal links populated
     assert "model.pkg.child_1" in merged["model.pkg.base"].meta["child_map"] or "model.pkg.child_1" in merged["model.pkg.synthetic"].meta["child_map"] or True
+
+
+def test_dbt_adapter_forwards_manifest_path(tmp_path: Path) -> None:
+    from tff.dbt.adapter import DBTAdapter
+    from tff.core.config import FitnessFunctionsConfig
+
+    custom_manifest = tmp_path / "prod" / "manifest.json"
+    custom_manifest.parent.mkdir(parents=True)
+    custom_manifest.write_text(
+        json.dumps({
+            "metadata": {"adapter_type": "duckdb"},
+            "nodes": {
+                "model.pkg.stg_ok": {
+                    "resource_type": "model",
+                    "name": "stg_ok",
+                    "original_file_path": "models/staging/stg_ok.sql",
+                    "columns": {},
+                    "config": {"materialized": "view"},
+                    "meta": {"owner": "team", "grain": "id"},
+                    "description": "ok",
+                    "raw_code": "SELECT id FROM src",
+                    "depends_on": {"nodes": []},
+                }
+            },
+            "sources": {},
+        }),
+        encoding="utf-8",
+    )
+    findings, checked, _ = DBTAdapter().run_checks(
+        project_root=tmp_path,
+        config=FitnessFunctionsConfig(),
+        manifest_path=custom_manifest,
+    )
+    assert checked == 1
+    assert isinstance(findings, list)
+
+
+def test_dbt_safe_mode_blocks_dbt_parse_fallback(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from tff.core.config import safe_mode_env
+    from tff.core.exceptions import TffManifestNotFoundError
+    from tff.dbt.manifest import _load_single_manifest
+
+    with safe_mode_env(True), patch("tff.dbt.manifest._run_dbt_parse") as mock_parse:
+        with pytest.raises(TffManifestNotFoundError, match="--safe-mode"):
+            _load_single_manifest(tmp_path)
+        mock_parse.assert_not_called()
+
 
 
 

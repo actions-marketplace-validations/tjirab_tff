@@ -14,6 +14,7 @@ def collect_dependency_graph_findings(
     models: dict[str, ModelRepresentation], config: FitnessFunctionsConfig
 ) -> list[LintFinding]:
     graph_config = config.checks.dependency_graph
+    severity_override = graph_config.severity
     reverse: dict[str, set[str]] = defaultdict(set)
     for model_name, model in models.items():
         if model.is_symbolic:
@@ -27,7 +28,10 @@ def collect_dependency_graph_findings(
             continue
 
         from tff.core.utils.paths import get_layer_from_path
-        layer = get_layer_from_path(model.path, layer_order=graph_config.order if hasattr(graph_config, "order") else config.layers.order)
+
+        custom_order = getattr(graph_config, "order", None)
+        layer_order = custom_order if isinstance(custom_order, list) else config.layers.order
+        layer = get_layer_from_path(model.path, layer_order=layer_order)
         if not graph_config.should_run(layer):
             continue
 
@@ -38,7 +42,7 @@ def collect_dependency_graph_findings(
             findings.append(
                 LintFinding(
                     check="dependency_graph",
-                    severity="error",
+                    severity=severity_override or "error",
                     model=str(model.name or model_name),
                     path=model_path_relative(model),
                     message=(
@@ -51,7 +55,7 @@ def collect_dependency_graph_findings(
             findings.append(
                 LintFinding(
                     check="dependency_graph",
-                    severity="warning",
+                    severity=severity_override or "warning",
                     model=str(model.name or model_name),
                     path=model_path_relative(model),
                     message=(
@@ -65,7 +69,7 @@ def collect_dependency_graph_findings(
             findings.append(
                 LintFinding(
                     check="dependency_graph",
-                    severity="warning",
+                    severity=severity_override or "warning",
                     model=str(model.name or model_name),
                     path=model_path_relative(model),
                     message=(

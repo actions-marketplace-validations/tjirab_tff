@@ -11,6 +11,7 @@ from sqlglot import parse_one
 
 from tff.core.model import ModelRepresentation
 from tff.core.rules.base import Rule, RuleViolation
+from tff.core.utils.jinja import clean_bruin_for_parsing
 
 if TYPE_CHECKING:
     from tff.core.report import Severity
@@ -22,7 +23,7 @@ MODEL_BLOCK_PATTERN = re.compile(r"^MODEL\s*\(.*?\)\s*;", re.DOTALL | re.IGNOREC
 class DecisionPointDetail:
     """Detailed record of a single cyclomatic decision point."""
 
-    kind: str  # 'case', 'when', 'if', 'where_and', 'where_or'
+    kind: str  # 'case', 'case_simple', 'when', 'if', 'where_and', 'where_or'
     line: int | None
     col: int | None
     snippet: str
@@ -99,10 +100,10 @@ class ComplexityInspection:
 
 
 def strip_model_block(sql: str) -> str:
-    return MODEL_BLOCK_PATTERN.sub("", sql).strip()
+    return clean_bruin_for_parsing(MODEL_BLOCK_PATTERN.sub("", sql))
 
 
-def _extract_node_line_col(node: exp.Expression) -> tuple[int | None, int | None]:
+def _extract_node_line_col(node: exp.Expr) -> tuple[int | None, int | None]:
     """Find the earliest line and column coordinates from an AST node or its leaf tokens."""
     meta = getattr(node, "meta", None)
     if isinstance(meta, dict) and "line" in meta:
@@ -120,17 +121,60 @@ def _extract_node_line_col(node: exp.Expression) -> tuple[int | None, int | None
     return None, None
 
 
-def count_decision_points(expression: exp.Expression) -> int:
+def _get_comparison_column(cond: exp.Expr | None) -> str | None:
+    """Extract lowercased column identifier if condition is a simple equality check."""
+    if not isinstance(cond, exp.EQ):
+        return None
+    left, right = cond.left, cond.right
+    if isinstance(left, (exp.Column, exp.Identifier)):
+        return getattr(left, "name", left.sql()).lower()
+    if isinstance(right, (exp.Column, exp.Identifier)):
+        return getattr(right, "name", right.sql()).lower()
+    return None
+
+
+def is_simple_case(case: exp.Case) -> bool:
+    """Return True if the CASE expression is a simple (value-mapping) CASE expression.
+
+    A simple CASE expression either:
+    1. Evaluates a single operand against discrete values: `CASE <operand> WHEN <val> ... END`.
+    2. Or is a searched CASE where all WHEN branches are simple equality comparisons against the same column/expression.
+    """
+    if case.this is not None:
+        return True
+    ifs = case.args.get("ifs", [])
+    if not ifs:
+        return False
+    first_col: str | None = None
+    for if_node in ifs:
+        col = _get_comparison_column(if_node.this)
+        if col is None:
+            return False
+        if first_col is None:
+            first_col = col
+        elif first_col != col:
+            return False
+    return True
+
+
+def count_decision_points(expression: exp.Expr) -> int:
     count = 0
     for node in expression.walk():
-        if isinstance(node, (exp.Case, exp.If)):
-            count += 1
+        if isinstance(node, exp.Case):
+            if is_simple_case(node):
+                count += 1
+        elif isinstance(node, exp.If):
+            if isinstance(node.parent, exp.Case):
+                if not is_simple_case(node.parent):
+                    count += 1
+            else:
+                count += 1
         elif isinstance(node, exp.Where):
             count += _count_boolean_branches(node.this)
     return count
 
 
-def _count_boolean_branches(expression: exp.Expression | None) -> int:
+def _count_boolean_branches(expression: exp.Expr | None) -> int:
     if expression is None:
         return 0
     count = 0
@@ -140,40 +184,56 @@ def _count_boolean_branches(expression: exp.Expression | None) -> int:
     return count
 
 
-def count_ctes(expression: exp.Expression) -> int:
+def count_ctes(expression: exp.Expr) -> int:
     return sum(1 for node in expression.walk() if isinstance(node, exp.CTE))
 
 
-def count_joins(expression: exp.Expression) -> int:
+def count_joins(expression: exp.Expr) -> int:
     return sum(1 for node in expression.walk() if isinstance(node, exp.Join))
 
 
-def has_nested_subquery_in_final_select(expression: exp.Expression) -> bool:
+def has_nested_subquery_in_final_select(expression: exp.Expr) -> bool:
     final_select = expression
     if isinstance(expression, exp.With):
         final_select = expression.this
     if not isinstance(final_select, exp.Select):
         return False
-    for node in final_select.find_all(exp.Subquery):
-        parent = node.parent
-        while parent and parent is not final_select:
-            if (
-                isinstance(parent, (exp.From, exp.Join))
-                and parent.parent is final_select
+
+    from_clause = final_select.args.get("from_")
+    if from_clause:
+        targets = [from_clause.this] + list(from_clause.expressions or [])
+        for target in targets:
+            if target and (
+                isinstance(target, exp.Subquery)
+                or any(isinstance(node, exp.Subquery) for node in target.walk())
             ):
                 return True
-            parent = parent.parent
+
+    for join in final_select.args.get("joins") or []:
+        if join.this and (
+            isinstance(join.this, exp.Subquery)
+            or any(isinstance(node, exp.Subquery) for node in join.this.walk())
+        ):
+            return True
+
     return False
 
 
-def _collect_ast_metrics(expression: exp.Expression) -> tuple[int, int, int]:
+def _collect_ast_metrics(expression: exp.Expr) -> tuple[int, int, int]:
     """Collect decision points, CTE counts, and Join counts in a single AST traversal."""
     decision_points = 0
     cte_count = 0
     join_count = 0
     for node in expression.walk():
-        if isinstance(node, (exp.Case, exp.If)):
-            decision_points += 1
+        if isinstance(node, exp.Case):
+            if is_simple_case(node):
+                decision_points += 1
+        elif isinstance(node, exp.If):
+            if isinstance(node.parent, exp.Case):
+                if not is_simple_case(node.parent):
+                    decision_points += 1
+            else:
+                decision_points += 1
         elif isinstance(node, exp.Where):
             decision_points += _count_boolean_branches(node.this)
         elif isinstance(node, exp.CTE):
@@ -186,7 +246,7 @@ def _collect_ast_metrics(expression: exp.Expression) -> tuple[int, int, int]:
 def analyze_sql(
     sql: str,
     dialect: str,
-    parsed: exp.Expression | None = None,
+    parsed: exp.Expr | None = None,
 ) -> dict[str, int | bool]:
     stripped = strip_model_block(sql)
     line_count = len([line for line in stripped.splitlines() if line.strip()])
@@ -201,16 +261,18 @@ def analyze_sql(
         if not stripped:
             return metrics
         try:
-            parsed = parse_one(stripped, read=dialect)
+            parsed_expr = parse_one(stripped, read=dialect)
         except Exception:
             return metrics
+    else:
+        parsed_expr = parsed
 
-    d_points, c_count, j_count = _collect_ast_metrics(parsed)
+    d_points, c_count, j_count = _collect_ast_metrics(parsed_expr)
     metrics["decision_points"] = d_points
     metrics["cte_count"] = c_count
     metrics["join_count"] = j_count
     metrics["nested_subquery_in_final_select"] = has_nested_subquery_in_final_select(
-        parsed
+        parsed_expr
     )
     return metrics
 
@@ -245,7 +307,7 @@ def inspect_sql_complexity(
     model_name: str = "",
     path: str | None = None,
     thresholds: dict[str, list[int]] | None = None,
-    parsed: exp.Expression | None = None,
+    parsed: exp.Expr | None = None,
 ) -> ComplexityInspection:
     """Analyze and inspect detailed SQL complexity metrics and decision points.
 
@@ -254,7 +316,16 @@ def inspect_sql_complexity(
     """
     from tff.core.config import DEFAULT_SQL_COMPLEXITY_THRESHOLDS
 
-    thresholds = {**DEFAULT_SQL_COMPLEXITY_THRESHOLDS, **(thresholds or {})}
+    if thresholds is None:
+        thresholds = dict(DEFAULT_SQL_COMPLEXITY_THRESHOLDS)
+    else:
+        thresholds = {
+            k: list(v)
+            for k, v in thresholds.items()
+            if v is not None
+            and v is not False
+            and not (isinstance(v, (list, tuple)) and len(v) == 2 and v[0] is None and v[1] is None)
+        }
 
     # If SQL has a MODEL (...) block, preserve line count with newlines
     preserved_sql = MODEL_BLOCK_PATTERN.sub(
@@ -287,46 +358,64 @@ def inspect_sql_complexity(
             cte_name = cte_ancestor.alias_or_name if cte_ancestor else None
 
             if isinstance(node, exp.Case):
-                first_line, col = _extract_node_line_col(node)
-                case_line = first_line
-                if (
-                    first_line
-                    and first_line > 1
-                    and 0 < first_line - 1 <= len(sql_lines)
-                    and "case" in sql_lines[first_line - 2].lower()
-                ):
-                    case_line = first_line - 1
-                snip = (
-                    sql_lines[case_line - 1].strip()
-                    if case_line and 0 < case_line <= len(sql_lines)
-                    else node.sql()[:50]
-                )
-                decision_points.append(
-                    DecisionPointDetail(
-                        kind="case",
-                        line=case_line,
-                        col=col,
-                        snippet=snip,
-                        cte_name=cte_name,
+                if is_simple_case(node):
+                    first_line, col = _extract_node_line_col(node)
+                    case_line = first_line
+                    if (
+                        first_line
+                        and first_line > 1
+                        and 0 < first_line - 1 <= len(sql_lines)
+                        and "case" in sql_lines[first_line - 2].lower()
+                    ):
+                        case_line = first_line - 1
+                    snip = (
+                        sql_lines[case_line - 1].strip()
+                        if case_line and 0 < case_line <= len(sql_lines)
+                        else node.sql()[:50]
                     )
-                )
+                    decision_points.append(
+                        DecisionPointDetail(
+                            kind="case_simple",
+                            line=case_line,
+                            col=col,
+                            snippet=snip,
+                            cte_name=cte_name,
+                        )
+                    )
             elif isinstance(node, exp.If):
-                dp_line, dp_col = _extract_node_line_col(node)
-                kind = "when" if isinstance(node.parent, exp.Case) else "if"
-                snip = (
-                    sql_lines[dp_line - 1].strip()
-                    if dp_line and 0 < dp_line <= len(sql_lines)
-                    else node.sql()[:50]
-                )
-                decision_points.append(
-                    DecisionPointDetail(
-                        kind=kind,
-                        line=dp_line,
-                        col=dp_col,
-                        snippet=snip,
-                        cte_name=cte_name,
+                if isinstance(node.parent, exp.Case):
+                    if not is_simple_case(node.parent):
+                        dp_line, dp_col = _extract_node_line_col(node)
+                        snip = (
+                            sql_lines[dp_line - 1].strip()
+                            if dp_line and 0 < dp_line <= len(sql_lines)
+                            else node.sql()[:50]
+                        )
+                        decision_points.append(
+                            DecisionPointDetail(
+                                kind="when",
+                                line=dp_line,
+                                col=dp_col,
+                                snippet=snip,
+                                cte_name=cte_name,
+                            )
+                        )
+                else:
+                    dp_line, dp_col = _extract_node_line_col(node)
+                    snip = (
+                        sql_lines[dp_line - 1].strip()
+                        if dp_line and 0 < dp_line <= len(sql_lines)
+                        else node.sql()[:50]
                     )
-                )
+                    decision_points.append(
+                        DecisionPointDetail(
+                            kind="if",
+                            line=dp_line,
+                            col=dp_col,
+                            snippet=snip,
+                            cte_name=cte_name,
+                        )
+                    )
             elif isinstance(node, exp.Where):
                 for b in node.this.walk():
                     if isinstance(b, (exp.And, exp.Or)):
@@ -373,15 +462,15 @@ def inspect_sql_complexity(
 
     # Recommendations
     recommendations: list[str] = []
-    dp_threshold = thresholds.get("decision_points", DEFAULT_SQL_COMPLEXITY_THRESHOLDS["decision_points"])
-    cte_threshold = thresholds.get("cte_count", DEFAULT_SQL_COMPLEXITY_THRESHOLDS["cte_count"])
-    join_threshold = thresholds.get("join_count", DEFAULT_SQL_COMPLEXITY_THRESHOLDS["join_count"])
-    line_threshold = thresholds.get("line_count", DEFAULT_SQL_COMPLEXITY_THRESHOLDS["line_count"])
+    dp_threshold = thresholds.get("decision_points")
+    cte_threshold = thresholds.get("cte_count")
+    join_threshold = thresholds.get("join_count")
+    line_threshold = thresholds.get("line_count")
 
     dp_count = int(metrics.get("decision_points", 0))
-    if dp_count > dp_threshold[0]:
+    if dp_threshold and dp_count > dp_threshold[0]:
         case_when_count = sum(
-            1 for dp in decision_points if dp.kind in ("case", "when", "if")
+            1 for dp in decision_points if dp.kind in ("case", "case_simple", "when", "if")
         )
         where_count = sum(
             1 for dp in decision_points if dp.kind in ("where_and", "where_or")
@@ -398,14 +487,14 @@ def inspect_sql_complexity(
             )
 
     cte_cnt = int(metrics.get("cte_count", 0))
-    if cte_cnt > cte_threshold[0]:
+    if cte_threshold and cte_cnt > cte_threshold[0]:
         recommendations.append(
             f"Model defines {cte_cnt} CTEs (warn>{cte_threshold[0]}, fail>{cte_threshold[1]}). "
             "Consider breaking down this complex transformation into multiple intermediate staging models."
         )
 
     join_cnt = int(metrics.get("join_count", 0))
-    if join_cnt > join_threshold[0]:
+    if join_threshold and join_cnt > join_threshold[0]:
         recommendations.append(
             f"Model executes {join_cnt} JOINs (warn>{join_threshold[0]}, fail>{join_threshold[1]}). "
             "Consider reviewing upstream marts or pre-joining relations in an intermediate layer."
@@ -417,7 +506,7 @@ def inspect_sql_complexity(
         )
 
     line_cnt = int(metrics.get("line_count", 0))
-    if line_cnt > line_threshold[0]:
+    if line_threshold and line_cnt > line_threshold[0]:
         recommendations.append(
             f"Model spans {line_cnt} lines (warn>{line_threshold[0]}, fail>{line_threshold[1]}). "
             "Consider modularizing into smaller, single-responsibility models."
@@ -445,6 +534,7 @@ def split_complexity_message(
     message: str,
     base_severity: Severity | str = "error",
     model_name: str | None = None,
+    severity_override: Severity | None = None,
 ) -> list[tuple[str, Severity]]:
     """Split a semicolon-delimited complexity violation message into (part, severity) pairs."""
     if model_name:
@@ -459,8 +549,10 @@ def split_complexity_message(
     parts = [p.strip() for p in message.split(";") if p.strip()]
     findings: list[tuple[str, Severity]] = []
     for part in parts:
-        if part.startswith("WARN:"):
-            part_severity: Severity = "warning"
+        if severity_override is not None:
+            part_severity: Severity = severity_override
+        elif part.startswith("WARN:"):
+            part_severity = "warning"
         elif part.startswith("FAIL:"):
             part_severity = "error" if base_severity == "error" else "warning"
         else:
@@ -492,7 +584,7 @@ class SqlComplexity(Rule):
             return None
 
         sql = model.get_sql()
-        if sql is None:
+        if not sql or not sql.strip():
             return None
 
         metrics = analyze_sql(sql, dialect=model.dialect, parsed=model.ast)

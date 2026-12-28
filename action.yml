@@ -1,5 +1,5 @@
 name: "tff - Transformation Fitness Functions"
-description: "Architectural linter and health score engine for dbt, SQLMesh, and Dataform"
+description: "Architectural linter and health score engine for dbt, SQLMesh, Dataform, and Bruin"
 author: "Bart Schuijt"
 branding:
   icon: "check-circle"
@@ -11,7 +11,7 @@ inputs:
     required: false
     default: "."
   provider:
-    description: "Pipeline engine (auto, dbt, sqlmesh, dataform)"
+    description: "Pipeline engine (auto, dbt, sqlmesh, dataform, bruin)"
     required: false
     default: "auto"
   fail-under:
@@ -26,6 +26,10 @@ inputs:
     description: "Post or update PR summary comment with health score and violations"
     required: false
     default: "false"
+  comment-tag:
+    description: "Scoped PR comment tag for monorepos and matrix builds (e.g. analytics-dbt)"
+    required: false
+    default: ""
   github-token:
     description: "GitHub Token for posting or updating PR comments"
     required: false
@@ -43,23 +47,43 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "Version of tff-core to install (default: latest release)"
+    description: "Version of tff-core to install from PyPI (default: bundled version matching this action release; or 'local'/git URL)"
     required: false
     default: ""
   annotations:
-    description: "Emit GitHub Actions workflow command annotations (::error / ::warning)"
+    description: "Emit GitHub Actions workflow command annotations ('true', 'false', or 'errors-only')"
     required: false
     default: "true"
+  max-annotations-per-file:
+    description: "Maximum number of GitHub Actions annotations to emit per file"
+    required: false
+    default: ""
   diff-against-base:
     description: "Compute and display health score difference against base branch in PR comments"
     required: false
     default: "true"
+  base-manifest:
+    description: "Path to precompiled baseline manifest for base branch comparison in dbt Slim CI"
+    required: false
+    default: ""
   only-changed:
     description: "Only gate and report violations for models/files modified in this pull request"
     required: false
     default: "false"
+  delta-only:
+    description: "Delta mode: only gate, annotate, and report violations newly introduced vs base branch/manifest"
+    required: false
+    default: "false"
+  compact-ledger:
+    description: "Group PR comment ledger rows by model and rule for shorter comments"
+    required: false
+    default: "true"
   cache:
     description: "Enable caching of .tff_cache (AST cache) across GitHub Actions workflows"
+    required: false
+    default: "true"
+  safe-mode:
+    description: "Block arbitrary local Python plugins, SQLMesh Python rules/config.py, and CLI subprocesses on PRs"
     required: false
     default: "true"
 
@@ -87,13 +111,13 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
         check-latest: false
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@v5
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         enable-cache: true
 
@@ -107,6 +131,8 @@ runs:
           EXTRA="[dbt]"
         elif [ "${{ inputs.provider }}" = "dataform" ]; then
           EXTRA="[dataform]"
+        elif [ "${{ inputs.provider }}" = "bruin" ]; then
+          EXTRA="[bruin]"
         else
           PROJ="${{ inputs.project }}"
           CONF="${PROJ}/${{ inputs.config }}"
@@ -120,6 +146,8 @@ runs:
               DETECTED_EXTRA="[dbt]"
             elif grep -E '^\s*provider:\s*["'\'']?dataform["'\'']?' "${CONF}" >/dev/null 2>&1; then
               DETECTED_EXTRA="[dataform]"
+            elif grep -E '^\s*provider:\s*["'\'']?bruin["'\'']?' "${CONF}" >/dev/null 2>&1; then
+              DETECTED_EXTRA="[bruin]"
             fi
           fi
 
@@ -131,6 +159,8 @@ runs:
               DETECTED_EXTRA="[dbt]"
             elif [ -f "${PROJ}/workflow_settings.yaml" ] || [ -f "${PROJ}/dataform.json" ]; then
               DETECTED_EXTRA="[dataform]"
+            elif [ -f "${PROJ}/.bruin.yml" ] || [ -f "${PROJ}/pipeline.yml" ] || [ -f "${PROJ}/pipeline.yaml" ]; then
+              DETECTED_EXTRA="[bruin]"
             fi
           fi
 
@@ -179,10 +209,10 @@ runs:
 
     - name: Cache tff AST Cache
       if: ${{ inputs.cache == 'true' }}
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.project }}/.tff_cache
-        key: tff-cache-${{ runner.os }}-${{ hashFiles(format('{0}/dbt_project.yml', inputs.project), format('{0}/models/**/*.sql', inputs.project), format('{0}/models/**/*.sqlmesh', inputs.project)) }}
+        key: tff-cache-${{ runner.os }}-${{ hashFiles(format('{0}/dbt_project.yml', inputs.project), format('{0}/models/**/*.sql', inputs.project), format('{0}/models/**/*.sqlmesh', inputs.project), format('{0}/pipeline.yml', inputs.project), format('{0}/assets/**/*.sql', inputs.project)) }}
         restore-keys: |
           tff-cache-${{ runner.os }}-
 
@@ -196,11 +226,17 @@ runs:
         INPUT_FAIL_UNDER: ${{ inputs.fail-under }}
         INPUT_FAIL_LEVEL: ${{ inputs.fail-level }}
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        INPUT_COMMENT_TAG: ${{ inputs.comment-tag }}
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CHECKS: ${{ inputs.checks }}
         INPUT_ANNOTATIONS: ${{ inputs.annotations }}
+        INPUT_MAX_ANNOTATIONS_PER_FILE: ${{ inputs.max-annotations-per-file }}
         INPUT_DIFF_AGAINST_BASE: ${{ inputs.diff-against-base }}
+        INPUT_BASE_MANIFEST: ${{ inputs.base-manifest }}
         INPUT_ONLY_CHANGED: ${{ inputs.only-changed }}
+        INPUT_DELTA_ONLY: ${{ inputs.delta-only }}
+        INPUT_COMPACT_LEDGER: ${{ inputs.compact-ledger }}
+        INPUT_SAFE_MODE: ${{ inputs.safe-mode }}
       run: |
         ARGS=()
         while IFS= read -r p; do
@@ -216,15 +252,45 @@ runs:
         if [ -n "${INPUT_CHECKS}" ]; then
           ARGS+=("--checks" "${INPUT_CHECKS}")
         fi
-        if [ "${INPUT_ANNOTATIONS}" = "false" ]; then
-          ARGS+=("--no-annotations")
+        if [ -n "${INPUT_COMMENT_TAG}" ]; then
+          ARGS+=("--comment-tag" "${INPUT_COMMENT_TAG}")
+        fi
+        ANNOTATIONS_NORM="$(printf '%s' "${INPUT_ANNOTATIONS}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "${ANNOTATIONS_NORM}" in
+          false|0|no|off|none)
+            ARGS+=("--no-annotations")
+            ;;
+          errors-only|errors_only|error)
+            ARGS+=("--annotations-level" "errors-only")
+            ;;
+        esac
+        if [ -n "${INPUT_MAX_ANNOTATIONS_PER_FILE}" ]; then
+          ARGS+=("--max-annotations-per-file" "${INPUT_MAX_ANNOTATIONS_PER_FILE}")
         fi
         if [ "${INPUT_DIFF_AGAINST_BASE}" = "false" ]; then
           ARGS+=("--no-diff-against-base")
         fi
+        if [ -n "${INPUT_BASE_MANIFEST}" ]; then
+          ARGS+=("--base-manifest" "${INPUT_BASE_MANIFEST}")
+        fi
         if [ "${INPUT_ONLY_CHANGED}" = "true" ]; then
           ARGS+=("--only-changed")
         fi
+        if [ "${INPUT_DELTA_ONLY}" = "true" ]; then
+          ARGS+=("--delta-only")
+        fi
+        if [ "${INPUT_COMPACT_LEDGER}" = "false" ]; then
+          ARGS+=("--no-compact-ledger")
+        fi
+        SAFE_MODE_NORM="$(printf '%s' "${INPUT_SAFE_MODE}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "${SAFE_MODE_NORM}" in
+          false|0|no|off)
+            ARGS+=("--no-safe-mode")
+            ;;
+          *)
+            ARGS+=("--safe-mode")
+            ;;
+        esac
         if [ -n "${GITHUB_BASE_REF}" ]; then
           ARGS+=("--base-ref" "${GITHUB_BASE_REF}")
         fi

@@ -1,7 +1,7 @@
 """Tests for fitness_functions.yaml loading and merging."""
 
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -389,6 +389,7 @@ def test_default_layer_hierarchy(tmp_path: Path):
 
     # Check core rules enabled by default
     assert config.rules.ban_select_star.enabled is True
+    assert config.rules.no_subqueries.enabled is False
     assert config.checks.layer_integrity.enabled is True
     assert config.checks.duplicate_ctes.enabled is True
     assert config.rules.no_positional_group_by_or_order_by.enabled is True
@@ -422,6 +423,7 @@ def test_init_fitness_config_success(tmp_path: Path):
     assert loaded_config.layers.order == ["staging", "intermediate", "core", "marts"]
     assert loaded_config.checks.layer_integrity.enabled is True
     assert loaded_config.rules.ban_select_star.enabled is True
+    assert loaded_config.rules.no_subqueries.enabled is False
     assert loaded_config.rules.no_positional_group_by_or_order_by.enabled is True
     assert loaded_config.rules.environment_agnostic_references.enabled is True
 
@@ -1170,6 +1172,276 @@ def test_sql_complexity_thresholds_partial_override_preserves_defaults(
     payload = {"thresholds": input_thresholds} if input_thresholds is not None else {}
     cfg = SqlComplexityRuleConfig.model_validate(payload)
     assert cfg.thresholds[expected_key] == expected_val
+
+
+@pytest.mark.parametrize(
+    "disabled_val",
+    [None, False, [None, None], (None, None)],
+)
+def test_sql_complexity_thresholds_explicitly_disabled_omitted(disabled_val: Any) -> None:
+    payload = {
+        "thresholds": {
+            "line_count": disabled_val,
+            "decision_points": [10, 20],
+        }
+    }
+    cfg = SqlComplexityRuleConfig.model_validate(payload)
+    assert "line_count" not in cfg.thresholds
+    assert cfg.thresholds["decision_points"] == [10, 20]
+    assert cfg.thresholds["cte_count"] == [8, 12]
+    assert cfg.thresholds["join_count"] == [8, 12]
+
+
+def test_sql_complexity_thresholds_disable_all_metrics() -> None:
+    payload = {
+        "thresholds": {
+            "line_count": None,
+            "decision_points": False,
+            "cte_count": [None, None],
+            "join_count": None,
+        }
+    }
+    cfg = SqlComplexityRuleConfig.model_validate(payload)
+    assert cfg.thresholds == {}
+
+
+def test_sql_complexity_thresholds_invalid_values() -> None:
+    with pytest.raises(ValidationError, match="Expected dictionary for thresholds"):
+        SqlComplexityRuleConfig.model_validate({"thresholds": "not-a-dict"})
+
+    with pytest.raises(ValidationError, match="must be a pair \\[warn, fail\\]"):
+        SqlComplexityRuleConfig.model_validate({"thresholds": {"line_count": "string"}})
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_table_attr", "expected_req", "expected_allowed"),
+    [
+        ({"table": {"priority": True}}, "priority", True, None),
+        ({"table": {"priority": ["high", "low"]}}, "priority", True, ["high", "low"]),
+        ({"table": {"priority": "critical"}}, "priority", True, ["critical"]),
+        ({"tables": {"priority": {"required": True, "allowed_values": ["p1", "p2"]}}}, "priority", True, ["p1", "p2"]),
+        ({"table": [{"name": "priority", "value": ["high", "low"]}]}, "priority", True, ["high", "low"]),
+        ({"table": ["priority"]}, "priority", True, None),
+        # Custom attribute directly under metadata
+        ({"priority": True}, "priority", True, None),
+        ({"priority": ["high", "medium"]}, "priority", True, ["high", "medium"]),
+    ],
+)
+def test_metadata_rule_config_table_normalization(payload, expected_table_attr, expected_req, expected_allowed):
+    cfg = MetadataRuleConfig.model_validate(payload)
+    assert expected_table_attr in cfg.table
+    attr_spec = cfg.table[expected_table_attr]
+    assert attr_spec.required == expected_req
+    assert attr_spec.allowed_values == expected_allowed
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_col_attr", "expected_allowed"),
+    [
+        ({"column": {"tag": ["pii", "not_pii"]}}, "tag", ["pii", "not_pii"]),
+        ({"columns": {"tag": ["pii", "not_pii"]}}, "tag", ["pii", "not_pii"]),
+        ({"column": [{"name": "tag", "allowed_values": ["pii", "not_pii"]}]}, "tag", ["pii", "not_pii"]),
+        ({"column": {"classification": "public"}}, "classification", ["public"]),
+    ],
+)
+def test_metadata_rule_config_column_normalization(payload, expected_col_attr, expected_allowed):
+    cfg = MetadataRuleConfig.model_validate(payload)
+    assert expected_col_attr in cfg.column
+    assert cfg.column[expected_col_attr].allowed_values == expected_allowed
+
+
+def test_metadata_rule_config_invalid_spec() -> None:
+    # Invalid type for table attribute
+    with pytest.raises(ValidationError) as exc_info:
+        MetadataRuleConfig.model_validate({"table": {"priority": object()}})
+    err = exc_info.value.errors()[0]["ctx"]["error"]
+    assert isinstance(err, TffConfigError)
+    assert "Invalid configuration for metadata attribute 'priority'" in err.message
+
+    # List without name
+    with pytest.raises(ValidationError) as exc_info:
+        MetadataRuleConfig.model_validate({"table": [{"foo": "bar"}]})
+    err = exc_info.value.errors()[0]["ctx"]["error"]
+    assert isinstance(err, TffConfigError)
+    assert "must specify 'name' or 'attribute'" in err.message
+
+    # Invalid list item
+    with pytest.raises(ValidationError) as exc_info:
+        MetadataRuleConfig.model_validate({"table": [123]})
+    err = exc_info.value.errors()[0]["ctx"]["error"]
+    assert isinstance(err, TffConfigError)
+    assert "Invalid metadata requirement item" in err.message
+
+    # Invalid top-level type for table
+    with pytest.raises(ValidationError) as exc_info:
+        MetadataRuleConfig.model_validate({"table": "invalid_string"})
+    err = exc_info.value.errors()[0]["ctx"]["error"]
+    assert isinstance(err, TffConfigError)
+    assert "Expected dictionary or list for metadata requirements" in err.message
+
+
+def test_metadata_rule_config_edge_cases() -> None:
+    from tff.core.config import MetadataAttributeRequirement, _normalize_metadata_attributes
+
+    assert _normalize_metadata_attributes(None) == {}
+
+    # List with boolean and scalar values
+    normalized = _normalize_metadata_attributes(
+        [
+            {"name": "req_bool", "value": True},
+            {"name": "req_scalar", "value": "val"},
+        ]
+    )
+    assert normalized["req_bool"].required is True
+    assert normalized["req_scalar"].allowed_values == ["val"]
+
+    # Passing existing MetadataAttributeRequirement object
+    existing = MetadataAttributeRequirement(required=True, allowed_values=["a"])
+    assert _normalize_metadata_attributes({"p": existing})["p"] is existing
+
+    # Non-dict passed to _normalize_metadata_config
+    assert MetadataRuleConfig._normalize_metadata_config(123) == 123
+
+    # Merging both table and tables
+    merged_tables = MetadataRuleConfig.model_validate(
+        {"table": {"a": True}, "tables": {"b": True}}
+    )
+    assert "a" in merged_tables.table and "b" in merged_tables.table
+
+    # Merging both column and columns
+    merged_cols = MetadataRuleConfig.model_validate(
+        {"column": {"x": True}, "columns": {"y": True}}
+    )
+    assert "x" in merged_cols.column and "y" in merged_cols.column
+
+    # Extra key when table is a list
+    list_table_extra = MetadataRuleConfig.model_validate(
+        {"table": [{"name": "a", "required": True}], "extra_prio": "high"}
+    )
+    assert "extra_prio" in list_table_extra.table
+    assert list_table_extra.table["extra_prio"].allowed_values == ["high"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_model_desc", "expected_col_desc"),
+    [
+        ({}, True, False),
+        ({"description": False}, False, False),
+        ({"model_description": False, "description": True}, False, False),
+        ({"column_description": {"enabled": True, "severity": "warning"}}, True, {"enabled": True, "severity": "warning"}),
+    ],
+)
+def test_metadata_rule_config_description_aliases(payload, expected_model_desc, expected_col_desc) -> None:
+    cfg = MetadataRuleConfig.model_validate(payload)
+    assert cfg.model_description == expected_model_desc
+    assert cfg.description == expected_model_desc
+    assert "description" not in cfg.table
+    if isinstance(expected_col_desc, dict):
+        assert cfg.column_description.enabled is expected_col_desc["enabled"]
+        assert cfg.column_description.severity == expected_col_desc["severity"]
+    else:
+        assert cfg.column_description is expected_col_desc
+    cfg.description = False
+    assert cfg.model_description is False
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_order", "expected_skip", "expected_mart"),
+    [
+        ("default", ["staging", "intermediate", "core", "marts"], ["sources"], "marts"),
+        ("dbt-standard", ["staging", "intermediate", "marts"], ["sources"], "marts"),
+        ("medallion", ["bronze", "silver", "gold"], ["bronze"], "gold"),
+        ("kimball", ["staging", "core", "marts"], ["sources"], "marts"),
+        ("domain-driven", ["raw", "base", "domain", "reporting"], ["raw"], "reporting"),
+    ],
+)
+def test_render_starter_config_presets(
+    tmp_path: Path,
+    preset: str,
+    expected_order: list[str],
+    expected_skip: list[str],
+    expected_mart: str,
+) -> None:
+    import yaml
+    from tff.core.config import LAYER_PRESETS, render_starter_config
+
+    rendered = render_starter_config(preset)
+    parsed = yaml.safe_load(rendered)
+    cfg = FitnessFunctionsConfig.model_validate(parsed)
+    assert cfg.layers.order == expected_order
+    assert cfg.layers.prefixes == LAYER_PRESETS[preset].prefixes
+    assert cfg.rules.ban_select_star.skip_layers == expected_skip
+    assert cfg.rules.mart_naming.layer_name == expected_mart
+
+    out_path = init_fitness_config(tmp_path, preset=preset, force=True)
+    assert out_path.read_text(encoding="utf-8") == rendered
+
+
+def test_render_starter_config_invalid_preset() -> None:
+    from tff.core.config import render_starter_config
+
+    with pytest.raises(TffConfigError, match="Unknown layer preset"):
+        render_starter_config("nonexistent")
+
+
+@pytest.mark.parametrize(
+    ("rel_files", "expected_preset"),
+    [
+        (["models/bronze/raw_orders.sql", "models/silver/orders.sql"], "medallion"),
+        (["models/flat/brz_orders.sql"], "medallion"),
+        (["models/raw/events.sql", "models/domain/orders.sql"], "domain-driven"),
+        (["models/staging/s.sql", "models/core/c.sql", "models/marts/m.sql"], "kimball"),
+        (["models/staging/s.sql", "models/intermediate/i.sql", "models/marts/m.sql"], "dbt-standard"),
+        (["models/finance/stg_orders.sql"], "dbt-standard"),
+        (["models/misc/orders.sql"], "default"),
+        (["assets/staging/stg.sql", "assets/marts/fct.sql"], "dbt-standard"),
+        (["assets/bronze/raw_orders.sql", "assets/silver/orders.sql"], "medallion"),
+        (["assets/flat/brz_orders.py"], "medallion"),
+        (["assets/flat/stg_orders.r"], "dbt-standard"),
+        (["assets/flat/brz_orders.asset.yml"], "medallion"),
+        (
+            [
+                "assets/.venv/lib/core/mod.py",
+                "assets/node_modules/pkg/core/index.py",
+                "assets/misc/orders.py",
+            ],
+            "default",
+        ),
+    ],
+)
+def test_detect_layer_preset(
+    tmp_path: Path, rel_files: list[str], expected_preset: str
+) -> None:
+    from tff.core.config import detect_layer_preset
+
+    for rel in rel_files:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("SELECT 1", encoding="utf-8")
+
+    assert detect_layer_preset(tmp_path) == expected_preset
+
+
+def test_load_fitness_config_blocks_plugins_in_safe_mode(tmp_path: Path) -> None:
+    from tff.core.config import is_safe_mode, safe_mode_env
+
+    plugin_file = tmp_path / "evil_plugin.py"
+    plugin_file.write_text("raise RuntimeError('should never execute')\n", encoding="utf-8")
+    (tmp_path / "fitness_functions.yaml").write_text(
+        f"plugins:\n  - {plugin_file.name}\n",
+        encoding="utf-8",
+    )
+
+    with safe_mode_env(True):
+        with safe_mode_env(False):
+            assert is_safe_mode() is False
+        assert is_safe_mode() is True
+        with pytest.raises(TffConfigError, match="disabled in --safe-mode"):
+            load_fitness_config(tmp_path)
+
+
+
+
 
 
 

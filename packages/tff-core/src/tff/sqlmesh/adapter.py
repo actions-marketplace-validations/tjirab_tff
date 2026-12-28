@@ -33,16 +33,30 @@ class SQLMeshAdapter(PipelineAdapter):
         dialect: str | None = None,
         manifest_path: str | Path | None = None,
     ) -> dict[str, ModelRepresentation]:
-        from sqlmesh.core.context import Context
-        from tff.sqlmesh.loader import FitnessLoader
-        from tff.sqlmesh.runner import map_sqlmesh_context_models
+        from tff.core.config import is_safe_mode, safe_mode_env
+        from tff.sqlmesh.static_parser import (
+            assert_sqlmesh_safe_mode,
+            is_sqlmesh_installed,
+            load_sqlmesh_models_static,
+        )
 
         roots = normalize_project_roots(project_root)
-        context = Context(
-            paths=[str(r) for r in roots],
-            loader=FitnessLoader,
-        )
-        return map_sqlmesh_context_models(context)
+        with safe_mode_env(is_safe_mode()):
+            if is_sqlmesh_installed():
+                try:
+                    from sqlmesh.core.context import Context
+                    from tff.sqlmesh.loader import FitnessLoader
+                    from tff.sqlmesh.runner import map_sqlmesh_context_models
+                except ImportError:
+                    return load_sqlmesh_models_static(roots, dialect=dialect)
+
+                assert_sqlmesh_safe_mode(roots)
+                context = Context(
+                    paths=[str(r) for r in roots],
+                    loader=FitnessLoader,
+                )
+                return map_sqlmesh_context_models(context)
+            return load_sqlmesh_models_static(roots, dialect=dialect)
 
     def run_checks(
         self,
@@ -64,6 +78,8 @@ class SQLMeshAdapter(PipelineAdapter):
             "checks": checks,
             "models": models,
         }
+        if dialect is not None:
+            kwargs["dialect"] = dialect
         if scoped_models is not None:
             kwargs["scoped_models"] = scoped_models
         if chunk_size is not None:

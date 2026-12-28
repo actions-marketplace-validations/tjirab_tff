@@ -4,19 +4,46 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
-from sqlmesh.core.context import Context
-from sqlmesh.core.linter.definition import AnnotatedRuleViolation
+if TYPE_CHECKING:
+    from sqlmesh.core.console import LinterConsole
+    from sqlmesh.core.context import Context
+    from sqlmesh.core.linter.definition import AnnotatedRuleViolation
+    from tff.core.registry import CheckDefinition
+    from tff.sqlmesh.loader import FitnessLoader, map_sqlmesh_model
+else:
+    try:
+        from sqlmesh.core.console import LinterConsole
+        from sqlmesh.core.context import Context
+        from sqlmesh.core.linter.definition import AnnotatedRuleViolation
+        from tff.sqlmesh.loader import FitnessLoader, map_sqlmesh_model
+    except ImportError:  # pragma: no cover - optional sqlmesh runtime
+        LinterConsole = object
+        Context = None
+        AnnotatedRuleViolation = None
+        FitnessLoader = None
+        map_sqlmesh_model = None
 
 from tff.core.adapter import normalize_project_roots
 from tff.core.config import FitnessFunctionsConfig, load_fitness_config
 from tff.core.model import ModelRepresentation
-from tff.core.registry import CheckRegistry, normalize_check_name, registry
+from tff.core.registry import (
+    CheckRegistry,
+    apply_severity_override,
+    normalize_check_name,
+    registry,
+)
 from tff.core.report import LintFinding, Severity, format_message, normalize_model_name
 from tff.core.rules import ALL_RULES as CORE_RULES
 from tff.core.utils.paths import model_path_relative
-from tff.sqlmesh.loader import FitnessLoader, map_sqlmesh_model
+from tff.sqlmesh.static_parser import (
+    SqlmeshLinterConfig,
+    assert_sqlmesh_safe_mode,
+    is_sqlmesh_installed,
+    load_sqlmesh_linter_config,
+    load_sqlmesh_models_static,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +54,8 @@ CHECK_COLLECTORS = {
 }
 
 
-class _SilentLinterConsole:
-    def show_linter_violations(self, *args, **kwargs) -> None:
+class _SilentLinterConsole(LinterConsole):
+    def show_linter_violations(self, *args: object, **kwargs: object) -> None:
         return None
 
 
@@ -53,10 +80,10 @@ def collect_sqlmesh_findings(
         if model.kind.is_symbolic:
             continue
 
-        if norm_scoped is not None:
+        if scoped_models is not None and norm_scoped is not None:
             m_name_str = str(model.name)
             if (
-                m_name_str not in scoped_models  # type: ignore[operator]
+                m_name_str not in scoped_models
                 and normalize_model_name(m_name_str) not in norm_scoped
             ):
                 continue
@@ -73,9 +100,12 @@ def collect_sqlmesh_findings(
 
             rule_name = violation.rule.name
             c_def = registry.get(rule_name)
+            configured_severity = (
+                c_def.get_configured_severity(config) if c_def and config else None
+            )
             rule_severity = (
-                c_def.get_severity(config)
-                if c_def and config
+                configured_severity
+                if configured_severity is not None
                 else violation.violation_type
             )
 
@@ -88,7 +118,10 @@ def collect_sqlmesh_findings(
                 from tff.core.rules.sql_complexity import split_complexity_message
 
                 parsed_parts = split_complexity_message(
-                    message, base_severity=rule_severity, model_name=model_label
+                    message,
+                    base_severity=rule_severity,
+                    model_name=model_label,
+                    severity_override=configured_severity,
                 )
             else:
                 base_sev: Severity = "warning" if rule_severity == "warning" else "error"
@@ -154,13 +187,17 @@ def _run_collector_safely(
             )
         ]
 
-    if norm_scoped is not None:
+    c_def = registry.get(name)
+    if c_def is not None:
+        dag_res = apply_severity_override(dag_res, c_def.get_configured_severity(config))
+
+    if scoped_models is not None and norm_scoped is not None:
         return [
             f
             for f in dag_res
             if f.model
             and (
-                f.model in scoped_models  # type: ignore[operator]
+                f.model in scoped_models
                 or normalize_model_name(str(f.model)) in norm_scoped
             )
         ]
@@ -223,6 +260,8 @@ def get_executed_checks(
         if name == "sqlmesh":
             if config.rules.ban_select_star.enabled:
                 executed.append("banselectstar")
+            if config.rules.no_subqueries.enabled:
+                executed.append("nosubqueries")
             if config.rules.filename_equals_modelname.enabled:
                 executed.append("filenameequalsmodelname")
             if config.rules.mart_naming.enabled:
@@ -250,16 +289,22 @@ def get_executed_checks(
             ):
                 executed.append("nopositionalorderby")
             if config.rules.metadata.enabled:
-                if config.rules.metadata.owner:
+                if config.rules.metadata.is_field_enabled("owner"):
                     executed.append("nomissingowner")
-                if config.rules.metadata.description:
+                if config.rules.metadata.is_field_enabled("model_description"):
                     executed.append("nomissingdescription")
-                if config.rules.metadata.grain:
+                if config.rules.metadata.is_field_enabled("column_description"):
+                    executed.append("nomissingcolumndescription")
+                if config.rules.metadata.is_field_enabled("grain"):
                     executed.append("nomissinggrain")
-                if config.rules.metadata.not_null:
+                if config.rules.metadata.is_field_enabled("not_null"):
                     executed.append("nomissingnotnull")
-                if config.rules.metadata.unique_values:
+                if config.rules.metadata.is_field_enabled("unique_values"):
                     executed.append("nomissinguniquevalues")
+                if config.rules.metadata.table:
+                    executed.append("nomissingtablemetadata")
+                if config.rules.metadata.column:
+                    executed.append("nomissingcolumnmetadata")
             for check_def in CheckRegistry.get_default().get_all_checks():
                 if (
                     check_def.rule_cls is not None
@@ -279,6 +324,123 @@ def map_sqlmesh_context_models(context: Context) -> dict[str, ModelRepresentatio
     return mapped
 
 
+def _rule_candidate_names(rule_def: CheckDefinition) -> list[str]:
+    """Return all SQLMesh rule names/aliases matching ``rule_def``."""
+    raw_names = [rule_def.id, rule_def.finding_id, *rule_def.aliases]
+    names = [n for n in raw_names if isinstance(n, str) and n]
+    if rule_def.id in ("no_positional_group_by", "no_positional_order_by"):
+        names.append("nopositionalgroupbyororderby")
+    return names
+
+
+def _filter_models_ignoring_rule(
+    models: dict[str, ModelRepresentation],
+    candidate_names: Sequence[str],
+) -> dict[str, ModelRepresentation]:
+    """Exclude models whose per-model ``ignored_rules`` suppress any name in ``candidate_names``."""
+    if not any(m.ignored_rules for m in models.values()):
+        return models
+    norm_candidates = {normalize_check_name(n) for n in candidate_names if n}
+    return {
+        model_name: model
+        for model_name, model in models.items()
+        if not (
+            (norm_ignored := {normalize_check_name(r) for r in model.ignored_rules if r})
+            and ("all" in norm_ignored or bool(norm_candidates & norm_ignored))
+        )
+    }
+
+
+def _load_root_linter_configs(
+    roots: Sequence[Path],
+) -> list[tuple[Path, SqlmeshLinterConfig]]:
+    """Load declarative YAML ``linter`` configs paired with their resolved project roots."""
+    return [(r.resolve(), load_sqlmesh_linter_config(r)) for r in roots]
+
+
+def _group_models_by_linter_config(
+    mapped_models: dict[str, ModelRepresentation],
+    root_linter_configs: Sequence[tuple[Path, SqlmeshLinterConfig]] | None,
+) -> list[tuple[SqlmeshLinterConfig, dict[str, ModelRepresentation]]]:
+    """Partition ``mapped_models`` by the declarative linter config of their owning root."""
+    if not root_linter_configs:
+        return [(SqlmeshLinterConfig(), mapped_models)]
+    if len(root_linter_configs) == 1:
+        return [(root_linter_configs[0][1], mapped_models)]
+
+    ordered_roots = sorted(
+        root_linter_configs, key=lambda item: len(item[0].parts), reverse=True
+    )
+    default_cfg = root_linter_configs[0][1]
+    grouped: dict[SqlmeshLinterConfig, dict[str, ModelRepresentation]] = {}
+
+    for model_name, model in mapped_models.items():
+        matched_cfg = default_cfg
+        if model.path:
+            resolved_path = Path(model.path).resolve()
+            for root_path, cfg in ordered_roots:
+                if resolved_path.is_relative_to(root_path):
+                    matched_cfg = cfg
+                    break
+        grouped.setdefault(matched_cfg, {})[model_name] = model
+
+    return list(grouped.items())
+
+
+def _run_static_model_rules(
+    mapped_models: dict[str, ModelRepresentation],
+    config: FitnessFunctionsConfig,
+    scoped_models: set[str] | None,
+    chunk_size: int | None,
+    checks: list[str] | None = None,
+    root_linter_configs: Sequence[tuple[Path, SqlmeshLinterConfig]] | None = None,
+) -> list[LintFinding]:
+    """Run core model rules directly on mapped models without SQLMesh Linter."""
+    rule_findings: list[LintFinding] = []
+    is_broad = checks is None or any(
+        normalize_check_name(c) in ("sqlmesh", "rules") for c in checks
+    )
+    target_rules = (
+        [
+            rule_def
+            for rule_def in registry.model_rules()
+            if rule_def.is_enabled(config, provider="sqlmesh")
+        ]
+        if is_broad
+        else [
+            c_def
+            for c_def in registry.resolve_checks(checks, config, provider="sqlmesh")
+            if c_def.scope == "model"
+        ]
+    )
+
+    for linter_cfg, subset_models in _group_models_by_linter_config(
+        mapped_models, root_linter_configs
+    ):
+        if linter_cfg.configured and not linter_cfg.enabled:
+            continue
+        for rule_def in target_rules:
+            candidate_names = _rule_candidate_names(rule_def)
+            mode = linter_cfg.rule_mode(candidate_names)
+            if mode == "skip":
+                continue
+            eligible_models = _filter_models_ignoring_rule(
+                subset_models, candidate_names
+            )
+            if not eligible_models:
+                continue
+            res = rule_def.run(
+                eligible_models,
+                config,
+                scoped_models=scoped_models,
+                chunk_size=chunk_size,
+            )
+            if mode == "warning" and rule_def.get_configured_severity(config) is None:
+                res = apply_severity_override(res, "warning")
+            rule_findings.extend(res)
+    return rule_findings
+
+
 def run_all_checks(
     project_root: Path | Sequence[Path] | None = None,
     context: Context | None = None,
@@ -287,6 +449,7 @@ def run_all_checks(
     models: dict[str, ModelRepresentation] | None = None,
     scoped_models: set[str] | None = None,
     chunk_size: int | None = None,
+    dialect: str | None = None,
 ) -> tuple[list[LintFinding], int, list[str]]:
     roots = normalize_project_roots(project_root or Path.cwd())
     primary_root = roots[0]
@@ -304,18 +467,44 @@ def run_all_checks(
         selected = ["sqlmesh"] + [
             name for name in CHECK_COLLECTORS if _check_enabled(config, name)
         ]
+        used_static_fallback = False
         if context is None and models is None:
-            context = Context(
-                paths=[str(r) for r in roots],
-                loader=FitnessLoader,
-            )
+            from tff.core.config import is_safe_mode, safe_mode_env
+
+            with safe_mode_env(is_safe_mode()):
+                if is_sqlmesh_installed() and Context is not None:
+                    assert_sqlmesh_safe_mode(roots)
+                    context = Context(
+                        paths=[str(r) for r in roots],
+                        loader=FitnessLoader,
+                    )
+                else:
+                    models = load_sqlmesh_models_static(
+                        roots,
+                        dialect=dialect,
+                        config=config,
+                        max_workers=config.workers,
+                    )
+                    used_static_fallback = True
+
+        mapped_models = (
+            models
+            if models is not None
+            else (map_sqlmesh_context_models(context) if context is not None else {})
+        )
 
         if context is not None:
             findings.extend(collect_sqlmesh_findings(context, config=config, scoped_models=scoped_models))
-
-        mapped_models = (
-            models if models is not None else map_sqlmesh_context_models(context)
-        )
+        elif used_static_fallback:
+            findings.extend(
+                _run_static_model_rules(
+                    mapped_models,
+                    config,
+                    scoped_models,
+                    chunk_size,
+                    root_linter_configs=_load_root_linter_configs(roots),
+                )
+            )
 
         for check_name, collector in CHECK_COLLECTORS.items():
             if _check_enabled(config, check_name) and collector is not None:
@@ -339,15 +528,27 @@ def run_all_checks(
 
         model_rules_requested = any(
             normalize_check_name(c) == "rules"
-            or (registry.get(c) is not None and registry.get(c).scope == "model")
+            or ((c_def := registry.get(c)) is not None and c_def.scope == "model")
             for c in checks
         )
 
         if context is None and (models is None or "sqlmesh" in selected):
-            context = Context(
-                paths=[str(r) for r in roots],
-                loader=FitnessLoader,
-            )
+            from tff.core.config import is_safe_mode, safe_mode_env
+
+            with safe_mode_env(is_safe_mode()):
+                if is_sqlmesh_installed() and Context is not None:
+                    assert_sqlmesh_safe_mode(roots)
+                    context = Context(
+                        paths=[str(r) for r in roots],
+                        loader=FitnessLoader,
+                    )
+                elif models is None:
+                    models = load_sqlmesh_models_static(
+                        roots,
+                        dialect=dialect,
+                        config=config,
+                        max_workers=config.workers,
+                    )
 
         mapped_models = (
             models
@@ -359,6 +560,17 @@ def run_all_checks(
         if "sqlmesh" in selected:
             if context is not None:
                 findings.extend(collect_sqlmesh_findings(context, config=config, scoped_models=scoped_models))
+            else:
+                findings.extend(
+                    _run_static_model_rules(
+                        mapped_models,
+                        config,
+                        scoped_models,
+                        chunk_size,
+                        checks=checks,
+                        root_linter_configs=_load_root_linter_configs(roots),
+                    )
+                )
         elif model_rules_requested:
             if context is not None:
                 all_sqlmesh_findings = collect_sqlmesh_findings(context, config=config, scoped_models=scoped_models)
@@ -377,17 +589,16 @@ def run_all_checks(
                         [f for f in all_sqlmesh_findings if normalize_check_name(f.check) in target_norms]
                     )
             elif mapped_models:
-                for chk in checks:
-                    c_def = registry.get(chk)
-                    if c_def is not None and c_def.scope == "model":
-                        findings.extend(
-                            c_def.run(
-                                mapped_models,
-                                config,
-                                scoped_models=scoped_models,
-                                chunk_size=chunk_size,
-                            )
-                        )
+                findings.extend(
+                    _run_static_model_rules(
+                        mapped_models,
+                        config,
+                        scoped_models,
+                        chunk_size,
+                        checks=checks,
+                        root_linter_configs=_load_root_linter_configs(roots),
+                    )
+                )
 
         # Run DAG checks
         for chk in checks:

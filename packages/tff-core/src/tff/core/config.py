@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Generator, Literal, Sequence
 
 import yaml
 from pydantic import (
@@ -22,17 +26,170 @@ Severity = Literal["error", "warning"]
 
 DEFAULT_LAYER_ORDER: list[str] = ["staging", "intermediate", "core", "marts"]
 
+SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", ".tff_cache", "node_modules", "__pycache__", ".bruin"}
+)
+
+DEFAULT_LAYER_PREFIXES: dict[str, str] = {
+    "stg_": "staging",
+    "int_": "intermediate",
+    "fct_": "marts",
+    "dim_": "marts",
+}
+
+
+@dataclass(frozen=True)
+class LayerPreset:
+    """Built-in architectural layer convention preset for `tff init`."""
+
+    name: str
+    order: tuple[str, ...]
+    skip_layers: tuple[str, ...]
+    mart_layer: str
+    prefixes: dict[str, str]
+    description: str
+
+
+LAYER_PRESETS: dict[str, LayerPreset] = {
+    "default": LayerPreset(
+        name="default",
+        order=("staging", "intermediate", "core", "marts"),
+        skip_layers=("sources",),
+        mart_layer="marts",
+        prefixes=dict(DEFAULT_LAYER_PREFIXES),
+        description="Standard 4-tier warehouse convention (staging -> intermediate -> core -> marts)",
+    ),
+    "dbt-standard": LayerPreset(
+        name="dbt-standard",
+        order=("staging", "intermediate", "marts"),
+        skip_layers=("sources",),
+        mart_layer="marts",
+        prefixes=dict(DEFAULT_LAYER_PREFIXES),
+        description="Official dbt Labs 3-tier layout (staging -> intermediate -> marts)",
+    ),
+    "medallion": LayerPreset(
+        name="medallion",
+        order=("bronze", "silver", "gold"),
+        skip_layers=("bronze",),
+        mart_layer="gold",
+        prefixes={
+            "brz_": "bronze",
+            "bronze_": "bronze",
+            "slv_": "silver",
+            "silver_": "silver",
+            "gld_": "gold",
+            "gold_": "gold",
+        },
+        description="Lakehouse medallion architecture (bronze -> silver -> gold)",
+    ),
+    "kimball": LayerPreset(
+        name="kimball",
+        order=("staging", "core", "marts"),
+        skip_layers=("sources",),
+        mart_layer="marts",
+        prefixes={
+            "stg_": "staging",
+            "fct_": "marts",
+            "dim_": "marts",
+        },
+        description="Kimball dimensional modeling layout (staging -> core -> marts)",
+    ),
+    "domain-driven": LayerPreset(
+        name="domain-driven",
+        order=("raw", "base", "domain", "reporting"),
+        skip_layers=("raw",),
+        mart_layer="reporting",
+        prefixes={
+            "raw_": "raw",
+            "base_": "base",
+            "dom_": "domain",
+            "rpt_": "reporting",
+        },
+        description="Domain-oriented warehouse layout (raw -> base -> domain -> reporting)",
+    ),
+}
+
+
+def render_starter_config(preset: str = "default") -> str:
+    """Render an annotated fitness_functions.yaml template for the requested preset."""
+    if preset not in LAYER_PRESETS:
+        valid = ", ".join(LAYER_PRESETS.keys())
+        raise TffConfigError(
+            f"Unknown layer preset '{preset}'.",
+            hint=f"Choose one of: {valid}",
+            details={"preset": preset, "valid_presets": list(LAYER_PRESETS.keys())},
+        )
+    spec = LAYER_PRESETS[preset]
+    order_lines = "\n".join(f"    - {layer}" for layer in spec.order)
+    skip_layers_str = f"[{', '.join(spec.skip_layers)}]"
+    prefixes_block = ""
+    if spec.prefixes != DEFAULT_LAYER_PREFIXES:
+        prefix_lines = "\n".join(f'    "{k}": {v}' for k, v in spec.prefixes.items())
+        prefixes_block = f"\n  prefixes:\n{prefix_lines}"
+
+    return _STARTER_CONFIG_TEMPLATE.format(
+        order_lines=order_lines,
+        prefixes_block=prefixes_block,
+        skip_layers=skip_layers_str,
+        mart_layer=spec.mart_layer,
+    )
+
+
+def detect_layer_preset(project_root: Path) -> str:
+    """Inspect model folders and filenames to suggest the closest built-in layer preset."""
+    dir_names: set[str] = set()
+    stems: list[str] = []
+    for base_name in ("models", "definitions", "assets"):
+        base_dir = project_root / base_name
+        if not base_dir.is_dir():
+            continue
+        for _, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for d in dirs:
+                dir_names.add(d.lower())
+            for fname in files:
+                lower = fname.lower()
+                if lower.endswith((".asset.yml", ".asset.yaml")):
+                    stems.append(lower.rsplit(".asset.", 1)[0])
+                else:
+                    p = Path(lower)
+                    if p.suffix in (".sql", ".sqlx", ".py", ".r"):
+                        stems.append(p.stem)
+
+    if dir_names & {"bronze", "silver", "gold"} or any(
+        s.startswith(("brz_", "bronze_", "slv_", "silver_", "gld_", "gold_")) for s in stems
+    ):
+        return "medallion"
+    if dir_names & {"base", "domain", "reporting"} or (
+        "raw" in dir_names and not (dir_names & {"staging", "intermediate", "marts"})
+    ):
+        return "domain-driven"
+    if "core" in dir_names and "intermediate" not in dir_names and (
+        "staging" in dir_names or "marts" in dir_names
+    ):
+        return "kimball"
+    if (
+        ("staging" in dir_names or "intermediate" in dir_names or "marts" in dir_names)
+        and "core" not in dir_names
+    ) or (
+        not (dir_names & {"core", "bronze", "silver", "gold"})
+        and any(s.startswith(("stg_", "int_", "fct_", "dim_")) for s in stems)
+    ):
+        return "dbt-standard"
+    return "default"
+
+
 MISSING_CONFIG_NOTICE: str = (
     "Notice: No fitness_functions.yaml found. Running with default layer conventions (staging -> intermediate -> core -> marts).\n"
     "Run 'tff init' to generate a project configuration file."
 )
 
-STARTER_CONFIG_YAML: str = """# =============================================================================
+_STARTER_CONFIG_TEMPLATE: str = """# =============================================================================
 # Transformation Fitness Functions (tff) Configuration
 # Documentation: https://github.com/tjirab/tff
 # =============================================================================
 
-# Pipeline engine provider (optional: auto, dbt, sqlmesh, dataform)
+# Pipeline engine provider (optional: auto, dbt, sqlmesh, dataform, bruin)
 # provider: dbt
 
 # Parallelism and caching options (optional)
@@ -44,12 +201,10 @@ STARTER_CONFIG_YAML: str = """# ================================================
 # Models in an upstream layer cannot depend on models in a downstream layer.
 layers:
   order:
-    - staging
-    - intermediate
-    - core
-    - marts
+{order_lines}{prefixes_block}
 
 # Project-level architectural and DAG checks
+# Every check supports `severity: error` or `severity: warning` (optional).
 checks:
   # Enforce unidirectional dependencies between layers and domain boundaries in marts
   layer_integrity:
@@ -101,26 +256,32 @@ checks:
     dimension_parity_groups: []
 
 # Model-level SQL rules
+# Every rule supports `severity: error` or `severity: warning` (optional).
 rules:
   # Prohibit 'SELECT *' to avoid silent breakage from upstream schema drift
   ban_select_star:
     enabled: true
-    skip_layers: [sources]
+    skip_layers: {skip_layers}
+
+  # Prohibit inline subqueries; enforce CTEs or upstream models
+  no_subqueries:
+    enabled: false
+    skip_layers: {skip_layers}
 
   # Require explicit column names instead of positional references in GROUP BY
   no_positional_group_by:
     enabled: true
-    skip_layers: [sources]
+    skip_layers: {skip_layers}
 
   # Require explicit column names instead of positional references in ORDER BY
   no_positional_order_by:
     enabled: true
-    skip_layers: [sources]
+    skip_layers: {skip_layers}
 
   # Require explicit column names instead of positional references (e.g. GROUP BY 1, 2)
   no_positional_group_by_or_order_by:
     enabled: true
-    skip_layers: [sources]
+    skip_layers: {skip_layers}
 
   # Prevent hardcoded environment prefixes/databases (e.g. prod, dev, uat)
   environment_agnostic_references:
@@ -131,10 +292,16 @@ rules:
   metadata:
     enabled: true
     owner: true
-    description: true
+    model_description: true
+    column_description: false
     grain: true
     not_null: true
     unique_values: true
+    # table:
+    #   priority: true
+    # column:
+    #   tag:
+    #     allowed_values: [pii, not_pii]
 
   # Monitor SQL complexity (cyclomatic decision points, join count, line count)
   sql_complexity:
@@ -152,13 +319,13 @@ rules:
   # Mart model naming convention (e.g. prefix with subdirectory)
   mart_naming:
     enabled: true
-    layer_name: marts
+    layer_name: {mart_layer}
     rule: prefix_with_subdirectory
 
   # Enforce standardized column naming conventions and replacements
   column_names:
     enabled: true
-    replacements: {}
+    replacements: {{}}
 
   # Enforce expected data types for columns matching specific naming patterns
   column_types:
@@ -168,7 +335,7 @@ rules:
   # Require standardized classification macros for specific columns
   classification_macros:
     enabled: true
-    skip_layers: [sources]
+    skip_layers: {skip_layers}
 
 # External plugins and custom rules (paths to Python files or installed packages)
 # plugins:
@@ -188,10 +355,15 @@ rules:
 #     project_warning: 50.0
 """
 
+STARTER_CONFIG_YAML: str = render_starter_config("default")
+
 
 class LayersConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     order: list[str] = Field(default_factory=lambda: list(DEFAULT_LAYER_ORDER))
+    prefixes: dict[str, str] = Field(
+        default_factory=lambda: dict(DEFAULT_LAYER_PREFIXES)
+    )
 
 
 class CheckEnabled(BaseModel):
@@ -243,13 +415,13 @@ class MaterializationDepthCheckConfig(LayerFilterConfig):
 
 
 class DuplicateCtesCheckConfig(LayerFilterConfig):
-    severity: Severity = "warning"
+    severity: Severity | None = "warning"
     min_ast_nodes: int = 12
     ignore_macros: bool = True
 
 
 class ConnascenceOfValueCheckConfig(LayerFilterConfig):
-    severity: Severity = "warning"
+    severity: Severity | None = "warning"
     min_occurrences: int = 2
     min_length: int = Field(default=0, ge=0)
     min_string_length: int | None = Field(default=None, ge=0)
@@ -266,7 +438,7 @@ class ConnascenceOfValueCheckConfig(LayerFilterConfig):
 
 
 class JoinTypeParityCheckConfig(LayerFilterConfig):
-    severity: Severity = "error"
+    severity: Severity | None = "error"
     equivalent_types: dict[str, list[str]] = Field(
         default_factory=lambda: {
             "text": ["text", "varchar", "string", "char", "nvarchar", "bpchar", "nchar"],
@@ -486,11 +658,24 @@ class SqlComplexityRuleConfig(LayerFilterConfig):
                 hint="Configure thresholds as a dictionary mapping metrics (e.g. 'decision_points', 'line_count') to [warn, fail] pairs.",
                 details={"rule": "sql_complexity", "field": "thresholds", "provided_type": type(v).__name__},
             )
+        result = dict(DEFAULT_SQL_COMPLEXITY_THRESHOLDS)
         for metric, val in v.items():
+            if (
+                val is None
+                or val is False
+                or (
+                    isinstance(val, (list, tuple))
+                    and len(val) == 2
+                    and val[0] is None
+                    and val[1] is None
+                )
+            ):
+                result.pop(metric, None)
+                continue
             if not isinstance(val, (list, tuple)) or len(val) != 2:
                 raise TffConfigError(
                     f"Threshold for metric '{metric}' in 'rules.sql_complexity' must be a pair [warn, fail], got {val}",
-                    hint="Provide a list of two non-negative integers [warn, fail] where warn <= fail.",
+                    hint="Provide a list of two non-negative integers [warn, fail] where warn <= fail, or null to disable.",
                     details={"rule": "sql_complexity", "metric": metric, "threshold": val},
                 )
             warn, fail = val
@@ -512,7 +697,8 @@ class SqlComplexityRuleConfig(LayerFilterConfig):
                     hint="Ensure the warning threshold is less than or equal to the fail threshold: [warn, fail].",
                     details={"rule": "sql_complexity", "metric": metric, "warn": warn, "fail": fail},
                 )
-        return {**DEFAULT_SQL_COMPLEXITY_THRESHOLDS, **v}
+            result[metric] = list(val)
+        return result
 
     @model_validator(mode="before")
     @classmethod
@@ -569,22 +755,186 @@ class ColumnTypesRuleConfig(LayerFilterConfig):
     )
 
 
+class MetadataAttributeRequirement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    required: bool = True
+    allowed_values: list[Any] | None = None
+    pattern: str | None = None
+    column_pattern: str | None = None
+    skip_columns: list[str] = Field(default_factory=list)
+    description: str | None = None
+
+
+def _normalize_metadata_attributes(raw: Any) -> dict[str, MetadataAttributeRequirement]:
+    if raw is None:
+        return {}
+    if isinstance(raw, list):
+        result: dict[str, MetadataAttributeRequirement] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                attr_name = item.get("name") or item.get("attribute")
+                if not attr_name:
+                    raise TffConfigError(
+                        "Metadata requirement entry in list must specify 'name' or 'attribute'.",
+                        hint="Specify 'name: <attribute_name>' for each metadata requirement.",
+                        details={"item": item},
+                    )
+                opts = {k: v for k, v in item.items() if k not in ("name", "attribute")}
+                if "value" in opts and "allowed_values" not in opts:
+                    val = opts.pop("value")
+                    if isinstance(val, (list, tuple)):
+                        opts["allowed_values"] = list(val)
+                    elif isinstance(val, bool):
+                        opts["required"] = val
+                    elif isinstance(val, (str, int, float)):
+                        opts["allowed_values"] = [val]
+                result[str(attr_name)] = MetadataAttributeRequirement.model_validate(opts)
+            elif isinstance(item, str):
+                result[item] = MetadataAttributeRequirement(required=True)
+            else:
+                raise TffConfigError(
+                    f"Invalid metadata requirement item: expected dict or str, got {type(item).__name__}",
+                    hint="Provide a list of metadata attribute names or objects.",
+                    details={"item": item},
+                )
+        return result
+    if isinstance(raw, dict):
+        result = {}
+        for key, val in raw.items():
+            if isinstance(val, bool):
+                if val:
+                    result[key] = MetadataAttributeRequirement(required=True)
+            elif isinstance(val, (list, tuple)):
+                result[key] = MetadataAttributeRequirement(
+                    required=True, allowed_values=list(val)
+                )
+            elif isinstance(val, (str, int, float)):
+                result[key] = MetadataAttributeRequirement(
+                    required=True, allowed_values=[val]
+                )
+            elif isinstance(val, dict):
+                result[key] = MetadataAttributeRequirement.model_validate(val)
+            elif isinstance(val, MetadataAttributeRequirement):
+                result[key] = val
+            else:
+                raise TffConfigError(
+                    f"Invalid configuration for metadata attribute '{key}': unexpected type {type(val).__name__}",
+                    hint="Configure attribute with boolean, list of allowed values, or a dictionary of options.",
+                    details={"attribute": key, "value": val},
+                )
+        return result
+    raise TffConfigError(
+        f"Expected dictionary or list for metadata requirements, got {type(raw).__name__}",
+        hint="Define metadata requirements as a key-value mapping.",
+        details={"provided_type": type(raw).__name__},
+    )
+
+
 class MetadataRuleConfig(LayerFilterConfig):
-    owner: bool = True
-    description: bool = True
-    grain: bool = True
-    not_null: bool = True
-    unique_values: bool = True
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    owner: bool | CheckEnabled = True
+    model_description: bool | CheckEnabled = True
+    column_description: bool | CheckEnabled = False
+    grain: bool | CheckEnabled = True
+    not_null: bool | CheckEnabled = True
+    unique_values: bool | CheckEnabled = True
+    table: dict[str, MetadataAttributeRequirement] = Field(default_factory=dict)
+    column: dict[str, MetadataAttributeRequirement] = Field(default_factory=dict)
+
+    @property
+    def description(self) -> bool | CheckEnabled:
+        return self.model_description
+
+    @description.setter
+    def description(self, value: bool | CheckEnabled) -> None:
+        self.model_description = value
+
+    def is_field_enabled(self, field: str) -> bool:
+        val = getattr(self, field)
+        if isinstance(val, CheckEnabled):
+            return bool(val.enabled)
+        return bool(val)
+
+    def get_field_severity(self, field: str) -> Severity | None:
+        val = getattr(self, field)
+        if isinstance(val, CheckEnabled) and val.severity is not None:
+            return val.severity
+        return self.severity
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_metadata_config(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+
+        d = dict(data)
+
+        if "tables" in d:
+            tables_val = d.pop("tables")
+            if "table" not in d:
+                d["table"] = tables_val
+            elif isinstance(d["table"], dict) and isinstance(tables_val, dict):
+                d["table"] = {**tables_val, **d["table"]}
+
+        if "columns" in d:
+            cols_val = d.pop("columns")
+            if "column" not in d:
+                d["column"] = cols_val
+            elif isinstance(d["column"], dict) and isinstance(cols_val, dict):
+                d["column"] = {**cols_val, **d["column"]}
+
+        if "description" in d:
+            desc_val = d.pop("description")
+            if "model_description" not in d:
+                d["model_description"] = desc_val
+
+        known_keys = {
+            "enabled",
+            "severity",
+            "skip_layers",
+            "only_layers",
+            "owner",
+            "model_description",
+            "column_description",
+            "grain",
+            "not_null",
+            "unique_values",
+            "table",
+            "column",
+        }
+
+        extra_keys = [k for k in d if k not in known_keys]
+        if extra_keys:
+            current_table = d.get("table", {})
+            if isinstance(current_table, dict):
+                current_table = dict(current_table)
+                for k in extra_keys:
+                    current_table[k] = d.pop(k)
+                d["table"] = current_table
+            elif isinstance(current_table, list):
+                current_table = list(current_table)
+                for k in extra_keys:
+                    current_table.append({"name": k, "value": d.pop(k)})
+                d["table"] = current_table
+
+        return d
+
+    @field_validator("table", "column", mode="before")
+    @classmethod
+    def _validate_attributes(cls, v: Any) -> dict[str, MetadataAttributeRequirement]:
+        return _normalize_metadata_attributes(v)
 
     @field_validator("grain", mode="before")
     @classmethod
-    def validate_model_grain(cls, v: Any) -> bool:
-        if isinstance(v, bool):
+    def validate_model_grain(cls, v: Any) -> bool | CheckEnabled:
+        if isinstance(v, (bool, CheckEnabled)):
             return v
+        if isinstance(v, dict):
+            return CheckEnabled.model_validate(v)
         if isinstance(v, str) and v.lower() in ("true", "false", "1", "0"):
             return v.lower() in ("true", "1")
         raise TffConfigError(
-            f"Invalid configuration for 'rules.metadata.grain': expected boolean, got {type(v).__name__}",
+            f"Invalid configuration for 'rules.metadata.grain': expected boolean or mapping, got {type(v).__name__}",
             hint="Set 'grain: true' or 'grain: false' under 'rules.metadata'.",
             details={"rule": "metadata", "field": "grain", "value": v, "provided_type": type(v).__name__},
         )
@@ -595,6 +945,11 @@ class FilenameEqualsModelnameRuleConfig(LayerFilterConfig):
 
 
 class BanSelectStarRuleConfig(LayerFilterConfig):
+    skip_layers: list[str] = Field(default_factory=lambda: ["sources"])
+
+
+class NoSubqueriesRuleConfig(LayerFilterConfig):
+    enabled: bool = False
     skip_layers: list[str] = Field(default_factory=lambda: ["sources"])
 
 
@@ -635,6 +990,9 @@ class RulesConfig(BaseModel):
     )
     ban_select_star: BanSelectStarRuleConfig = Field(
         default_factory=BanSelectStarRuleConfig
+    )
+    no_subqueries: NoSubqueriesRuleConfig = Field(
+        default_factory=NoSubqueriesRuleConfig
     )
     no_positional_group_by: NoPositionalGroupByRuleConfig = Field(
         default_factory=NoPositionalGroupByRuleConfig
@@ -855,7 +1213,7 @@ class FitnessFunctionsConfig(BaseModel):
         if not isinstance(v, str):
             raise TffConfigError(
                 f"Expected string for provider, got {type(v).__name__}",
-                hint="Specify provider as a string, e.g. 'dbt', 'sqlmesh', 'dataform', or 'auto'.",
+                hint="Specify provider as a string, e.g. 'dbt', 'sqlmesh', 'dataform', 'bruin', or 'auto'.",
                 details={"field": "provider", "provided_type": type(v).__name__},
             )
         val = v.strip().lower()
@@ -921,10 +1279,61 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+_SAFE_MODE_PIN: ContextVar[bool | None] = ContextVar("_SAFE_MODE_PIN", default=None)
+
+
+def is_safe_mode(safe_mode: bool | None = None) -> bool:
+    """Return True when untrusted Python/CLI execution is disabled via safe_mode, pin, or TFF_SAFE_MODE."""
+    if safe_mode is not None:
+        return bool(safe_mode)
+    pinned = _SAFE_MODE_PIN.get()
+    if pinned is not None:
+        return pinned
+    return os.environ.get("TFF_SAFE_MODE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def apply_safe_mode(enabled: bool) -> tuple[str | None, Token[bool | None]]:
+    """Pin safe mode in-process and sync TFF_SAFE_MODE, returning previous state for restoration."""
+    prev_env = os.environ.get("TFF_SAFE_MODE")
+    token = _SAFE_MODE_PIN.set(enabled)
+    if enabled:
+        os.environ["TFF_SAFE_MODE"] = "1"
+    else:
+        os.environ.pop("TFF_SAFE_MODE", None)
+    return prev_env, token
+
+
+def restore_safe_mode(prev_state: tuple[str | None, Token[bool | None]]) -> None:
+    """Restore TFF_SAFE_MODE and in-process safe mode pin from apply_safe_mode."""
+    prev_env, token = prev_state
+    _SAFE_MODE_PIN.reset(token)
+    if prev_env is None:
+        os.environ.pop("TFF_SAFE_MODE", None)
+    else:
+        os.environ["TFF_SAFE_MODE"] = prev_env
+
+
+@contextmanager
+def safe_mode_env(enabled: bool) -> Generator[None, None, None]:
+    """Temporarily pin safe mode and TFF_SAFE_MODE for the duration of a call."""
+    prev_state = apply_safe_mode(enabled)
+    try:
+        yield
+    finally:
+        restore_safe_mode(prev_state)
+
+
 def load_fitness_config(
     project_root: Path | Sequence[Path | str] | str,
     config_path: str | Path | None = "fitness_functions.yaml",
     overrides: dict[str, Any] | None = None,
+    *,
+    safe_mode: bool | None = None,
 ) -> FitnessFunctionsConfig:
     """Load fitness config with defaults, yaml file, and optional overrides."""
     from tff.core.adapter import normalize_project_roots
@@ -997,7 +1406,7 @@ def load_fitness_config(
     if config.plugins:
         from tff.core.plugins import load_plugins
 
-        load_plugins(config.plugins, project_root=primary_root)
+        load_plugins(config.plugins, project_root=primary_root, safe_mode=safe_mode)
 
     return config
 
@@ -1006,15 +1415,17 @@ def init_fitness_config(
     project_root: Path,
     filename: str = "fitness_functions.yaml",
     force: bool = False,
+    preset: str = "default",
 ) -> Path:
     """Scaffold an annotated starter fitness_functions.yaml configuration file."""
+    content = render_starter_config(preset)
     target = project_root / filename
     if target.exists() and not force:
         raise FileExistsError(
             f"'{target.name}' already exists in {project_root}. Use --force to overwrite."
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(STARTER_CONFIG_YAML, encoding="utf-8")
+    target.write_text(content, encoding="utf-8")
     return target
 
 

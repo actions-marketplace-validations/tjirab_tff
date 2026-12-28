@@ -1,18 +1,21 @@
 # Using tff with dbt
 
-tff integrates with [dbt](https://www.getdbt.com) using the `tff-core` package with the `dbt` extra. Rather than running at query time, it inspects your compiled dbt project manifest to run linter rules and architectural validation.
+tff integrates with [dbt](https://www.getdbt.com) via the **`tff-core`** PyPI package (CLI command: `tff`). When `target/manifest.json` exists, `tff-core[dbt]` analyzes your compiled dbt project using `sqlglot` alone—with **zero `dbt-core` runtime dependencies** and **zero warehouse connections**.
 
 ---
 
 ## Installation
 
-Install the dbt adapter extra:
+Install `tff-core` for dbt (or run directly via `uvx`):
 
 ```bash
-# With uv:
+# Zero-install execution:
+uvx --from "tff-core[dbt]" tff check
+
+# Or add to your project:
 uv add "tff-core[dbt]"
 
-# Or pip:
+# Or install with pip:
 pip install "tff-core[dbt]"
 ```
 
@@ -45,26 +48,35 @@ The `tff` dbt linter reads `target/manifest.json` relative to your project root.
 * **Ephemeral Models** are mapped as symbolic models.
 
 ### 2. Metadata Mapping
-tff maps dbt model metadata to generic rules from either the node-level `meta` or model-level `config.meta` configurations. This enables metadata rules (`nomissingowner`, `nomissingdescription`, and `nomissinggrain`) to work on dbt projects:
+
+tff maps dbt model metadata to generic rules from either the node-level `meta` or model-level `config.meta` configurations. This enables metadata rules (`nomissingowner`, `nomissingdescription`, `nomissingcolumndescription`, and `nomissinggrain`) to work on dbt projects:
+
 * **`owner`**: Mapped from `meta.owner` or `config.meta.owner`.
 * **`description`**: Mapped from the standard dbt `description` field.
+* **`column_description`**: Mapped from each column's `columns.<name>.description` field.
 * **`grain`**: Mapped from `meta.grain`, `meta.grains`, `config.meta.grain`, or `config.meta.grains`.
 
 ### 3. Schema Test to Audit Mapping
+
 dbt represents tests as independent nodes in the DAG. tff parses these test nodes (like `not_null`, `unique`, or `accepted_values`) and maps them back to the target model's `audits` list. This enables rules like `nomissinguniquevalues` and `nomissingnotnull` to evaluate model schemas correctly.
 
 ### 4. Layer and Domain Mapping
+
 tff infers the layer of a model from its folder path relative to the `models/` directory:
-* `models/staging/stg_users.sql` $\rightarrow$ layer: `staging`
-* `models/marts/marketing/all_users.sql` $\rightarrow$ layer: `marts`, domain: `marketing`
+
+* `models/staging/stg_users.sql` → layer: `staging`
+* `models/marts/marketing/all_users.sql` → layer: `marts`, domain: `marketing`
 
 This layer and domain structure is evaluated against your `layers.order` configuration and the custom layer isolation boundaries.
 
 ### 5. Multi-Project & Cross-Project Manifest Merging (dbt Mesh)
+
 In modular dbt architectures (such as dbt Mesh or split monorepos/multi-repos), multiple projects can be linted and analyzed simultaneously by passing repeatable `-p` / `--project` flags:
+
 ```bash
 tff lint -p projects/core -p projects/marketing
 ```
+
 * **Cohesive Model Graph**: Merges `nodes`, `sources`, `exposures`, and `metrics` from all manifests.
 * **Unified Cross-Project DAG**: Unifies `parent_map` and `child_map` across projects so cross-project `ref('upstream_project', 'model_name')` dependencies, view nesting depth, and layer integrity are evaluated end-to-end across project boundaries.
 * **Automatic `dbt parse` Fallback**: If `target/manifest.json` is missing in any project root, `tff` automatically falls back to generating the manifest on the fly via `dbt parse`.
@@ -82,7 +94,7 @@ tff lint [--project PATH ...] [--config PATH] [--provider PROVIDER] [--manifest 
 
 * **`--project`** / **`-p`**: Path to your project root (default: current directory). Can be specified multiple times for multi-repo or multi-project dbt setups (e.g. `tff lint -p path/to/upstream -p path/to/downstream`).
 * **`--config`**: Path to `fitness_functions.yaml` (default: `fitness_functions.yaml`).
-* **`--provider`**: The pipeline engine provider: `auto`, `dbt`, `sqlmesh`, or `dataform` (default: `auto`).
+* **`--provider`**: The pipeline engine provider: `auto`, `dbt`, `sqlmesh`, `dataform`, or `bruin` (default: `auto`).
 * **`--manifest`**: Path to precompiled dbt `manifest.json` (default: auto-detected under `target/manifest.json`).
 * **`--dialect`**: The SQL dialect used by your data warehouse, used for SQL parsing checks (dbt only; default: auto-inferred).
 * **`--checks`**: Comma-separated list of active checks to execute.
@@ -97,7 +109,7 @@ tff health [--project PATH] [--config PATH] [--provider PROVIDER] [--manifest PA
 
 * **`--project`**: Path to your project root (default: current directory).
 * **`--config`**: Path to `fitness_functions.yaml` (default: `fitness_functions.yaml`).
-* **`--provider`**: The pipeline engine provider: `auto`, `dbt`, `sqlmesh`, or `dataform` (default: `auto`).
+* **`--provider`**: The pipeline engine provider: `auto`, `dbt`, `sqlmesh`, `dataform`, or `bruin` (default: `auto`).
 * **`--manifest`**: Path to precompiled dbt `manifest.json` (default: auto-detected under `target/manifest.json`).
 * **`--dialect`**: SQL dialect for parsing (dbt only; default: auto-inferred).
 * **`--fail-under`**: Exit non-zero when the overall health score (0–100) is below this threshold (default: `0.0`).
@@ -108,12 +120,12 @@ tff health [--project PATH] [--config PATH] [--provider PROVIDER] [--manifest PA
   tff health --scope models/marts/marketing models/marts/finance
   ```
 * **`--group-by`**: Controls the grouping of the detailed health breakdown:
-  * `connascence` *(default)* — groups checks by connascence category (CoN, CoT, CoP, …).
-  * `domain` — groups by path segment under `models/` (e.g. `models/sources`, `models/marts/marketing`), making it easy to see which domain is the weakest.
-  ```bash
-  tff health --group-by domain
-  tff health --scope models/marts --group-by domain
-  ```
+    * `connascence` *(default)* — groups checks by connascence category (CoN, CoT, CoP, …).
+    * `domain` — groups by path segment under `models/` (e.g. `models/sources`, `models/marts/marketing`), making it easy to see which domain is the weakest.
+    ```bash
+    tff health --group-by domain
+    tff health --scope models/marts --group-by domain
+    ```
 * **Weights & Penalties**: Scoring weights and severity penalties can be configured under `health:` in `fitness_functions.yaml`. See [Health Scoring Configuration](rules_and_checks.md#3-health-scoring-configuration).
 
 ---
@@ -126,7 +138,7 @@ Enforce tff fitness functions automatically on git commit using [pre-commit](htt
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/tjirab/tff
-    rev: v0.11.0
+    rev: v1.1.0
     hooks:
       - id: tff-lint
 
@@ -140,7 +152,7 @@ Both `tff-lint` and `tff-lint-fix` default to bare `tff-core`, which supports db
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/tjirab/tff
-    rev: v0.11.0
+    rev: v1.1.0
     hooks:
       - id: tff-lint
         additional_dependencies: ["tff-core[dbt]"]

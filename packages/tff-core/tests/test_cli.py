@@ -14,6 +14,7 @@ from tff.core.cli import (
     _render_rules_table,
     main,
     mask_sensitive_args,
+    positive_int,
 )
 from tff.core.registry import CheckDefinition
 
@@ -1065,6 +1066,31 @@ def test_cli_init_force_overwrite(tmp_path: Path, capsys):
     assert "Overwrote fitness_functions.yaml" in captured.out
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "setup_rel", "expected_snippet", "expected_layer"),
+    [
+        (["--preset", "medallion"], None, "(preset: medallion)", "bronze"),
+        (["--detect"], "models/bronze/raw_orders.sql", "(preset: medallion)", "bronze"),
+    ],
+)
+def test_cli_init_preset_and_detect(
+    tmp_path: Path,
+    capsys,
+    extra_args: list[str],
+    setup_rel: str | None,
+    expected_snippet: str,
+    expected_layer: str,
+) -> None:
+    if setup_rel:
+        p = tmp_path / setup_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("SELECT 1", encoding="utf-8")
+    exit_code = main(["init", "--project", str(tmp_path), *extra_args])
+    assert exit_code == 0
+    assert expected_snippet in capsys.readouterr().out
+    assert expected_layer in (tmp_path / "fitness_functions.yaml").read_text(encoding="utf-8")
+
+
 def test_cli_init_unexpected_error(tmp_path: Path, capsys):
     with patch("tff.core.cli.init_fitness_config", side_effect=OSError("Disk full")):
         exit_code = main(["init", "--project", str(tmp_path)])
@@ -1181,7 +1207,7 @@ def test_cli_lint_github_annotations_flag(tmp_path: Path, capsys):
         assert exit_code == 0
         captured = capsys.readouterr()
         assert (
-            "::warning file=models/staging/stg_users.sql,line=1,title=WRN · Missing owner (Quality & Metadata)::* Missing model owner. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
+            "::warning file=models/staging/stg_users.sql,line=1,title=WRN · Missing owner::* Missing model owner. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
             in captured.out
         )
 
@@ -1206,7 +1232,7 @@ def test_cli_lint_github_actions_env(tmp_path: Path, capsys, monkeypatch):
         exit_code = main(["lint", "--project", str(tmp_path)])
         assert exit_code == 1
         captured = capsys.readouterr()
-        assert "::error file=models/marts/fct_orders.sql,line=25,title=ERR · No SELECT * (Connascence of Name)::! SELECT * forbidden" in captured.out
+        assert "::error file=models/marts/fct_orders.sql,line=25,title=ERR · No SELECT *::! SELECT * forbidden" in captured.out
 
 
 def test_cli_lint_github_actions_env_sarif_no_annotations(tmp_path: Path, capsys, monkeypatch):
@@ -1271,7 +1297,7 @@ def test_cli_lint_format_github_with_findings(tmp_path: Path, capsys):
         # Only pure workflow command annotations in stdout, no rich summary table
         assert (
             captured.out.strip()
-            == "::error file=models/marts/fct_orders.sql,line=12,title=ERR · No SELECT * (Connascence of Name)::! SELECT * not permitted in marts. See https://tff.readthedocs.io/en/latest/rules_and_checks/#ban-select-ban_select_star"
+            == "::error file=models/marts/fct_orders.sql,line=12,title=ERR · No SELECT *::! SELECT * not permitted in marts. See https://tff.readthedocs.io/en/latest/rules_and_checks/#ban-select-ban_select_star"
         )
         assert "LINT FAILED" not in captured.out
 
@@ -1312,7 +1338,7 @@ def test_cli_lint_structured_with_github_annotations(tmp_path: Path, capsys):
         assert data["version"] == "2.1.0"
         # annotations routed to stderr to prevent corrupting stdout
         assert (
-            "::warning file=models/staging/stg_customers.sql,line=1,title=WRN · Missing owner (Quality & Metadata)::* Missing owner attribute. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
+            "::warning file=models/staging/stg_customers.sql,line=1,title=WRN · Missing owner::* Missing owner attribute. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
             in captured.err
         )
 
@@ -1324,7 +1350,7 @@ def test_cli_lint_structured_with_github_annotations(tmp_path: Path, capsys):
         data_json = json.loads(captured_json.out)
         assert data_json["command"] == "lint"
         assert (
-            "::warning file=models/staging/stg_customers.sql,line=1,title=WRN · Missing owner (Quality & Metadata)::* Missing owner attribute. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
+            "::warning file=models/staging/stg_customers.sql,line=1,title=WRN · Missing owner::* Missing owner attribute. See https://tff.readthedocs.io/en/latest/rules_and_checks/#metadata-metadata"
             in captured_json.err
         )
 
@@ -1949,11 +1975,17 @@ def test_cli_lint_autofix_interactive_spinner(tmp_path: Path):
     ]
     mock_adapter.load_models.return_value = {"user_model": model}
 
+    def mock_autofix(*args, **kwargs):
+        on_prog = kwargs.get("on_progress")
+        if on_prog:
+            on_prog(Path("user_model.sql"), 1, 1)
+        return ["Synchronized model name to 'user_model' in user_model.sql"]
+
     with patch("tff.core.cli._get_adapter", return_value=mock_adapter), \
          patch("tff.core.cli._detect_provider", return_value="dbt"), \
          patch("sys.stderr.isatty", return_value=True), \
          patch.dict(os.environ, {"TERM": "xterm-256color", "CI": ""}, clear=False), \
-         patch("tff.core.autofix.apply_autofixes", return_value=["Synchronized model name to 'user_model' in user_model.sql"]), \
+         patch("tff.core.autofix.apply_autofixes", side_effect=mock_autofix), \
          patch("tff.core.cli.render_lint_report", return_value=True) as mock_render:
         exit_code = main(["lint", "--project", str(tmp_path), "--fix"])
         assert exit_code == 0
@@ -2195,6 +2227,34 @@ def test_cli_docs_and_action_chunk_size_flag(tmp_path: Path):
         assert args_passed.chunk_size == 20
 
 
+def test_positive_int_validator():
+    import argparse
+
+    assert positive_int("1") == 1
+    assert positive_int("42") == 42
+    with pytest.raises(argparse.ArgumentTypeError, match="strictly positive integer"):
+        positive_int("0")
+    with pytest.raises(argparse.ArgumentTypeError, match="strictly positive integer"):
+        positive_int("-5")
+    with pytest.raises(argparse.ArgumentTypeError, match="Invalid integer value"):
+        positive_int("not_a_number")
+
+
+@pytest.mark.parametrize("subcommand", ["lint", "health", "docs", "action"])
+@pytest.mark.parametrize("flag", ["--workers", "--chunk-size"])
+@pytest.mark.parametrize("invalid_val", ["0", "-1", "abc"])
+def test_cli_rejects_non_positive_int_flags(subcommand: str, flag: str, invalid_val: str, capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main([subcommand, flag, invalid_val])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert (
+        "strictly positive integer" in captured.err
+        or "Invalid integer value" in captured.err
+        or "invalid positive_int value" in captured.err
+    )
+
+
 @pytest.mark.parametrize("flag", ["-p", "--project"])
 def test_cli_action_multi_project_flags(flag: str, tmp_path: Path) -> None:
     p1 = tmp_path / "p1"
@@ -2357,6 +2417,25 @@ def test_deprecated_provider_cli_tff_error(
         captured = capsys.readouterr()
         assert "FAIL Error: Provider check failed" in captured.err
         assert "● Hint: Fix model SQL" in captured.err
+
+
+@pytest.mark.parametrize(
+    "cli_mod",
+    [
+        pytest.param("tff.dbt.cli", id="dbt"),
+        pytest.param("tff.dataform.cli", id="dataform"),
+        pytest.param("tff.sqlmesh.cli", id="sqlmesh"),
+    ],
+)
+def test_deprecated_provider_cli_check_alias(tmp_path: Path, cli_mod: str) -> None:
+    import importlib
+
+    mod = importlib.import_module(cli_mod)
+    with patch("tff.core.cli._deprecated_provider_cli", return_value=0) as mock_dep:
+        exit_code = mod.main(["check", "--project", str(tmp_path)])
+        assert exit_code == 0
+        mock_dep.assert_called_once()
+        assert mock_dep.call_args[0][1].command == "check"
 
 
 @pytest.mark.parametrize(
@@ -2617,6 +2696,42 @@ def test_render_complexity_inspection_unconfigured_metric_does_not_fail(
     assert "—" in captured.out
 
 
+def test_handle_model_complexity_explain_with_disabled_metrics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sql_file = tmp_path / "long_model.sql"
+    sql_file.write_text("\n".join(["SELECT 1"] * 300), encoding="utf-8")
+
+    cfg_file = tmp_path / "fitness_functions.yaml"
+    cfg_file.write_text(
+        """
+rules:
+  sql_complexity:
+    thresholds:
+      line_count: null
+      decision_points: [15, 25]
+""",
+        encoding="utf-8",
+    )
+
+    exit_code = main([
+        "explain",
+        "sqlcomplexity",
+        "--model",
+        str(sql_file),
+        "--config",
+        str(cfg_file),
+        "--project",
+        str(tmp_path),
+    ])
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "Lines" in captured.out
+    assert "PASS" in captured.out
+    assert "—" in captured.out
+
+
+
 def test_handle_model_complexity_explain_adapter_error(capsys: pytest.CaptureFixture[str]) -> None:
     mock_adapter = MagicMock()
     mock_adapter.load_models.side_effect = RuntimeError("Adapter crash")
@@ -2826,6 +2941,92 @@ def test_info_all_adapters_sqlmesh_variations(
         assert code_json == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["adapters"]["sqlmesh"] == expected_json_adapter
+
+
+@pytest.mark.parametrize("fmt", ["github", "text", "json"])
+def test_cli_lint_annotations_level_and_per_file_cap(tmp_path: Path, capsys, fmt: str) -> None:
+    findings = [
+        _make_finding(check="r1", severity="warning", message="w", path="models/a.sql"),
+        _make_finding(check="r2", severity="error", message="e1", path="models/a.sql"),
+        _make_finding(check="r3", severity="error", message="e2", path="models/a.sql"),
+    ]
+    mock_adapter = MagicMock()
+    mock_adapter.provider_name = "dbt"
+    mock_adapter.run_checks.return_value = (findings, 1, ["rules"])
+    (tmp_path / "fitness_functions.yaml").write_text("version: 1\n")
+
+    extra = ["--format", fmt] if fmt == "github" else (["--format", fmt, "--github-annotations"] if fmt == "json" else ["--github-annotations"])
+    with patch("tff.core.cli._get_adapter", return_value=mock_adapter):
+        code = main(["lint", "-p", str(tmp_path), "--provider", "dbt", "--annotations-level", "errors-only", "--max-annotations-per-file", "1", "--no-log", *extra])
+    assert code == 1
+    captured = capsys.readouterr()
+    stream_text = captured.err if fmt == "json" else captured.out
+    assert stream_text.count("::error") == 1
+    assert "::warning" not in stream_text
+
+
+def test_cli_action_new_flags(tmp_path: Path) -> None:
+    with patch("tff.core.action.execute_action", return_value=0) as mock_action:
+        code = main([
+            "action", "-p", str(tmp_path), "--delta-only",
+            "--annotations-level", "errors-only", "--max-annotations-per-file", "2", "--no-compact-ledger",
+        ])
+        assert code == 0
+        ns = mock_action.call_args[0][0]
+        assert ns.delta_only is True
+        assert ns.annotations_level == "errors-only"
+        assert ns.max_annotations_per_file == 2
+        assert ns.compact_ledger is False
+
+
+@pytest.mark.parametrize(
+    ("flag", "env_val", "expect_venv_injected", "expect_exit"),
+    [
+        (["--safe-mode"], None, False, 1),
+        (["--no-plugins"], None, False, 1),
+        (["--no-safe-mode"], "1", True, 0),
+    ],
+)
+def test_cli_safe_mode_venv_and_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: list[str],
+    env_val: str | None,
+    expect_venv_injected: bool,
+    expect_exit: int,
+) -> None:
+    (tmp_path / "dbt_project.yml").touch()
+    plugin_file = tmp_path / "p.py"
+    plugin_file.write_text("# harmless test plugin\n", encoding="utf-8")
+    (tmp_path / "fitness_functions.yaml").write_text("plugins:\n  - p.py\n", encoding="utf-8")
+    if env_val is not None:
+        monkeypatch.setenv("TFF_SAFE_MODE", env_val)
+
+    mock_adapter = MagicMock()
+    mock_adapter.run_checks.return_value = ([], 0, [])
+    with patch("tff.core.cli._get_adapter", return_value=mock_adapter), \
+         patch("tff.core.cli._inject_target_venv", return_value=[]) as mock_venv:
+        code = main(["lint", "-p", str(tmp_path), "--no-log", *flag])
+        assert code == expect_exit
+        assert mock_venv.called is expect_venv_injected
+    assert os.environ.get("TFF_SAFE_MODE") == env_val
+
+
+@pytest.mark.parametrize("subcommand", ["lint", "health", "docs", "action"])
+def test_cli_subcommand_help_mentions_bruin(
+    subcommand: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import re
+
+    with pytest.raises(SystemExit) as exc_info:
+        main([subcommand, "--help"])
+    assert exc_info.value.code == 0
+    help_text = re.sub(
+        r"(\w)-\s+(\w)", r"\1-\2", " ".join(capsys.readouterr().out.split())
+    )
+    assert "dbt, Dataform, and Bruin" in help_text
+    assert "Bruin parse-pipeline JSON" in help_text
+
 
 
 

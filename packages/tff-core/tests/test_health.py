@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 from rich.console import Console
 
@@ -64,6 +65,7 @@ def _make_config(
         "no_positional_group_by",
         "no_positional_order_by",
         "no_positional_group_by_or_order_by",
+        "no_subqueries",
     ]
     checks_dict = {c: {"enabled": c in (enabled_checks or [])} for c in all_checks}
     rules_dict = {r: {"enabled": r in (enabled_rules or [])} for r in all_rules}
@@ -153,7 +155,7 @@ def test_render_health_report_smoke() -> None:
     assert "PROJECT FITNESS SCORE" in output
     assert "OVERALL HEALTH" in output
     assert "DIMENSION" in output
-    assert "Connascence of Name" in output
+    assert "Naming & Schema Coupling" in output
     assert "DOMAIN BREAKDOWN" in output
     assert "STATUS" in output
     assert "ACTION" in output
@@ -884,6 +886,9 @@ def test_cli_health_verbose_flag(tmp_path, monkeypatch) -> None:
         ("join_type_parity", 3, "Align data types across 3 JOIN conditions"),
         ("nomissingowner", 1, "Add missing contract metadata to 1 model"),
         ("nomissingowner", 2, "Add missing contract metadata to 2 models"),
+        ("nomissingtablemetadata", 1, "Add missing contract metadata to 1 model"),
+        ("nomissingcolumnmetadata", 2, "Add missing contract metadata to 2 models"),
+        ("nomissingcolumndescription", 2, "Add missing contract metadata to 2 models"),
         ("banselectstar", 1, "Replace 1 wildcard SELECT * query"),
         ("banselectstar", 2, "Replace 2 wildcard SELECT * queries"),
         ("layer_integrity", 1, "Fix 1 layer integrity violation"),
@@ -892,6 +897,8 @@ def test_cli_health_verbose_flag(tmp_path, monkeypatch) -> None:
         ("nopositionalgroupby", 2, "Replace 2 positional GROUP BY references"),
         ("nopositionalorderby", 1, "Replace 1 positional ORDER BY reference"),
         ("nopositionalorderby", 2, "Replace 2 positional ORDER BY references"),
+        ("nosubqueries", 1, "Replace 1 inline subquery with CTEs"),
+        ("nosubqueries", 2, "Replace 2 inline subqueries with CTEs"),
     ],
 )
 def test_get_action_phrase(check: str, count: int, expected: str) -> None:
@@ -1062,6 +1069,28 @@ def test_health_score_calibration_fixed_graph_snapshots(
                 "Project-level": {"label": "Project-level", "score": 0.0, "models_checked": 1, "issues": 1, "errors": 1},
             },
         ),
+        (
+            ["assets/analytics/report.R", "assets/analytics/helper.r"],
+            False,
+            [
+                ("banselectstar", "error", "err", "helper", "assets/analytics/helper.r"),
+            ],
+            {
+                "assets/analytics": {"label": "analytics", "score": 50.0, "models_checked": 2, "issues": 1, "errors": 1},
+            },
+        ),
+        (
+            ["assets/sources/players.asset.yml", "assets/sources/events.asset.yaml", "assets/sources/schema.yml", "assets/marts/marketing/orders.ASSET.YAML", "models/sources/ignored.asset.yml"],
+            False,
+            [("banselectstar", "error", "err", "players", "assets/sources/players.asset.yml")],
+            {"assets/sources": {"label": "sources", "score": 50.0, "models_checked": 2, "issues": 1, "errors": 1}, "assets/marts/marketing": {"label": "marts/marketing", "score": 100.0, "models_checked": 1, "issues": 0, "errors": 0}},
+        ),
+        (
+            ["models/staging/stg_orders.sql", "models/.venv/lib/ignored.sql", "models/node_modules/pkg/ignored.sql", "models/__pycache__/ignored.py", "models/.hidden/nested/secret.sql", "assets/sources/raw.asset.yml", "assets/.bruin/cache/ignored.asset.yml", "assets/.git/hooks/ignored.py", "assets/.custom/deep/ignored.sql"],
+            False,
+            [],
+            {"models/staging": {"label": "staging", "score": 100.0, "models_checked": 1, "issues": 0, "errors": 0}, "assets/sources": {"label": "sources", "score": 100.0, "models_checked": 1, "issues": 0, "errors": 0}},
+        ),
     ],
 )
 def test_calculate_domain_health_parametrized(
@@ -1112,5 +1141,110 @@ def test_calculate_domain_health_parametrized(
     json_payload = get_health_json_data(scores, models_checked=max(len(disk_files), 1))
     assert "by_domain" in json_payload
     assert set(json_payload["by_domain"].keys()) == set(expected_domains.keys())
+
+
+def test_calculate_domain_health_prunes_skip_and_dot_dirs(tmp_path: Path) -> None:
+    """Verify os.walk prunes SKIP_DIRS and dot-directories and skips broken symlinks."""
+    for rel in ("assets/sources/raw.asset.yml", "assets/.venv/ignored.sql", "assets/node_modules/ignored.sql", "assets/.bruin/ignored.asset.yml", "assets/.hidden/ignored.sql"):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("name: x\n", encoding="utf-8")
+    (tmp_path / "assets/sources/broken.asset.yml").symlink_to(tmp_path / "missing.yml")
+
+    visited_roots: list[str] = []
+    real_walk = os.walk
+
+    def tracking_walk(*args: Any, **kwargs: Any):
+        for root, dirs, files in real_walk(*args, **kwargs):
+            visited_roots.append(root)
+            yield root, dirs, files
+
+    with patch("tff.core.utils.paths.os.walk", side_effect=tracking_walk):
+        scores = calculate_health_scores([], models_checked=1, config=_make_config(enabled_rules=["ban_select_star"]), provider="bruin", project_root=tmp_path)
+
+    assert list(scores["by_domain"].keys()) == ["assets/sources"]
+    assert scores["by_domain"]["assets/sources"]["models_checked"] == 1
+    pruned = {".venv", "node_modules", ".bruin", ".hidden"}
+    assert all(not (pruned & set(Path(r).parts)) for r in visited_roots)
+
+
+@pytest.mark.parametrize(
+    ("base", "domain", "valid_name", "blocked_name"),
+    [
+        ("models", "staging", "ok.sql", "blocked.sql"),
+        ("assets", "sources", "ok.asset.yml", "blocked.asset.yml"),
+    ],
+)
+def test_calculate_domain_health_skips_unreadable_entries(
+    tmp_path: Path, base: str, domain: str, valid_name: str, blocked_name: str
+) -> None:
+    """Verify calculate_domain_health skips entries raising PermissionError and walk OSError."""
+    target_dir = tmp_path / base / domain
+    target_dir.mkdir(parents=True)
+    (target_dir / valid_name).write_text("SELECT 1", encoding="utf-8")
+    (target_dir / blocked_name).write_text("SELECT 1", encoding="utf-8")
+    orig_is_file = Path.is_file
+
+    def selective_is_file(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if self.name == blocked_name:
+            raise PermissionError("Permission denied")
+        return orig_is_file(self, *args, **kwargs)
+
+    cfg = _make_config(enabled_rules=["ban_select_star"])
+    with patch.object(Path, "is_file", autospec=True, side_effect=selective_is_file):
+        by_domain = calculate_domain_health(
+            {"enabled_checks": {"banselectstar"}, "check_findings": {}},
+            config=cfg,
+            project_root=tmp_path,
+        )
+    assert by_domain[f"{base}/{domain}"]["models_checked"] == 1
+
+    with patch("tff.core.utils.paths.os.walk", side_effect=OSError("Disk error")):
+        fallback = calculate_domain_health(
+            {"enabled_checks": {"banselectstar"}, "check_findings": {}},
+            config=cfg,
+            project_root=tmp_path,
+        )
+    assert list(fallback.keys()) == ["project"]
+
+
+@pytest.mark.parametrize(
+    ("base", "domain", "ext"),
+    [("models", "staging", ".sql"), ("assets", "sources", ".asset.yml")],
+)
+def test_calculate_domain_health_rejects_escaping_symlinks_and_loops(
+    tmp_path: Path, base: str, domain: str, ext: str
+) -> None:
+    """Verify calculate_domain_health ignores escaping file/dir symlinks and symlink loops."""
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    target_dir = project / base / domain
+    target_dir.mkdir(parents=True)
+    outside.mkdir()
+    ext_file = outside / f"ext{ext}"
+    ext_file.write_text("SELECT 1", encoding="utf-8")
+    (target_dir / f"ok{ext}").write_text("SELECT 1", encoding="utf-8")
+    (target_dir / f"escape{ext}").symlink_to(ext_file)
+    a, b = target_dir / f"loop_a{ext}", target_dir / f"loop_b{ext}"
+    a.symlink_to(b)
+    b.symlink_to(a)
+
+    cfg = _make_config(enabled_rules=["ban_select_star"])
+    by_domain = calculate_domain_health(
+        {"enabled_checks": {"banselectstar"}, "check_findings": {}},
+        config=cfg,
+        project_root=project,
+    )
+    assert list(by_domain.keys()) == [f"{base}/{domain}"]
+    assert by_domain[f"{base}/{domain}"]["models_checked"] == 1
+
+    sym_project = tmp_path / "sym_project"
+    sym_project.mkdir()
+    (sym_project / base).symlink_to(outside)
+    sym_domain = calculate_domain_health(
+        {"enabled_checks": {"banselectstar"}, "check_findings": {}},
+        config=cfg,
+        project_root=sym_project,
+    )
+    assert list(sym_domain.keys()) == ["project"]
 
 

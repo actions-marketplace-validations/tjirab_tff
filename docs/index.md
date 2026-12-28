@@ -4,7 +4,7 @@
 
 # Fast, Zero-Warehouse-Cost Architectural Linter & DAG Governance
 
-**Enforce clean boundaries, layer integrity, and logic deduplication for dbt, SQLMesh, and Dataform.**
+**Enforce clean boundaries, layer integrity, and logic deduplication for dbt (plus SQLMesh, Dataform, and Bruin).**
 
 [![PyPI version](https://img.shields.io/pypi/v/tff-core.svg?logo=pypi)](https://pypi.org/project/tff-core/)
 [![Downloads](https://img.shields.io/pypi/dm/tff-core.svg)](https://pypi.org/project/tff-core/)
@@ -53,15 +53,15 @@ FAIL — 4 errors block merge. Run `tff --fix` for auto-correctable rules.
 
 ## Evaluation (Zero Configuration)
 
-Run `tff` inside any existing transformation repository without creating any configuration file. `tff` immediately infers default architectural conventions (`staging` → `intermediate` → `core` → `marts`):
+Run `tff` (PyPI distribution: **`tff-core`**; CLI command: **`tff`**) inside any transformation repository without creating a configuration file. `tff-core[dbt]` parses compiled `target/manifest.json` artifacts directly with `sqlglot`—requiring **zero `dbt-core` runtime dependencies** and **zero warehouse credentials**:
 
-=== "dbt"
+=== "dbt (Primary)"
 
     ```bash
-    # Instant zero-install invocation:
+    # Instant zero-install invocation (package: tff-core, CLI: tff):
     uvx --from "tff-core[dbt]" tff check
 
-    # Or install adapter:
+    # Or install permanently:
     pip install "tff-core[dbt]"
 
     # Audit existing models for layer violations & duplicate CTEs
@@ -71,7 +71,7 @@ Run `tff` inside any existing transformation repository without creating any con
     tff health
     ```
 
-=== "SQLMesh"
+=== "SQLMesh (Additional Engine)"
 
     ```bash
     # Instant zero-install invocation:
@@ -87,7 +87,7 @@ Run `tff` inside any existing transformation repository without creating any con
     tff health
     ```
 
-=== "Dataform"
+=== "Dataform (Additional Engine)"
 
     ```bash
     # Instant zero-install invocation:
@@ -97,6 +97,22 @@ Run `tff` inside any existing transformation repository without creating any con
     pip install "tff-core[dataform]"
 
     # Audit existing models for layer violations & duplicate CTEs
+    tff check
+
+    # Compute baseline architectural health score (0–100)
+    tff health
+    ```
+
+=== "Bruin (Additional Engine)"
+
+    ```bash
+    # Instant zero-install invocation:
+    uvx --from "tff-core[bruin]" tff check
+
+    # Or install adapter:
+    pip install "tff-core[bruin]"
+
+    # Audit existing assets for layer violations & duplicate CTEs
     tff check
 
     # Compute baseline architectural health score (0–100)
@@ -151,3 +167,12 @@ For full CLI options and flags, see the [CLI Reference](cli.md).
 - [API Reference - Adapters](api/adapters.md)
 - [API Reference - Rules & Checks](api/rules.md)
 - [Architecture & Contributor Guide](contributing.md)
+
+---
+
+## Security & Trust Model
+
+!!! warning "Run tff only against repositories you trust"
+    `tff` dynamically loads and executes custom Python linter rules from your project's `linter/` directory (in SQLMesh projects) or configured plugin paths, and reads filesystem paths declared in `fitness_functions.yaml` and related JSON files (such as schema contract groups or exclusion files).
+
+    Run this tool only against repositories you trust, the same as you would run `sqlmesh plan`, `dbt compile`, or `make test`. Do not run `tff check` or `tff lint` on untrusted repositories without first reviewing project Python scripts and configuration files.

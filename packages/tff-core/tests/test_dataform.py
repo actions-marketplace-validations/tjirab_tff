@@ -403,6 +403,10 @@ def test_load_dataform_models_direct_sqlx(tmp_path: Path):
     assert user_model.grains == ["id"]
     assert "raw.raw_users" in user_model.depends_on
     assert len(user_model.audits) >= 2
+    assert "id" in user_model.columns
+    assert user_model.columns["id"].description == "ID"
+    assert user_model.columns["id"].data_type == "int64"
+    assert user_model.columns["email"].description == "User email"
 
 
 def test_cli_compile_fallback(tmp_path: Path):
@@ -994,6 +998,17 @@ def test_dataform_multi_project_roots(tmp_path: Path, root_count: int) -> None:
 
     _, checked, _ = run_all_checks(project_root=roots, config=None)
     assert checked == root_count
+
+
+def test_dataform_safe_mode_skips_cli_compilation(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from tff.core.config import safe_mode_env
+    from tff.dataform.manifest import _compile_via_cli
+
+    with safe_mode_env(True), patch("tff.dataform.manifest.subprocess.run") as mock_run:
+        assert _compile_via_cli(tmp_path) is None
+        mock_run.assert_not_called()
+
 
 
 

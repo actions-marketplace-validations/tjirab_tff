@@ -35,8 +35,8 @@ from rich.text import Text
 
 from tff.core.config import FitnessFunctionsConfig, HealthPenaltiesConfig
 from tff.core.report import CHECK_LABELS, CONNASCENCE_CATEGORIES, LintFinding
-
 from tff.core.registry import normalize_check_name, registry
+from tff.core.utils.paths import iter_pruned_files
 
 PROJECT_LEVEL_CHECKS: set[str] = registry.get_project_level_check_names()
 CATEGORIES: dict[str, list[str]] = registry.get_categories()
@@ -313,12 +313,12 @@ def calculate_health_scores(
 DIMENSION_DISPLAY_NAMES: dict[str, str] = {
     "Dynamic Coupling & DAG Structure": "Architecture & DAG",
     "Quality & Metadata (Non-Connascence)": "Contract & Metadata",
-    "Connascence of Algorithm (CoA)": "Connascence of Algorithm",
-    "Connascence of Position (CoP)": "Connascence of Position",
-    "Connascence of Value (CoV)": "Connascence of Value",
-    "Connascence of Name (CoN)": "Connascence of Name",
-    "Connascence of Type (CoT)": "Connascence of Type",
-    "Connascence of Meaning (CoM)": "Connascence of Meaning",
+    "Connascence of Algorithm (CoA)": "Duplicated Logic (CTEs)",
+    "Connascence of Position (CoP)": "Positional SQL Coupling",
+    "Connascence of Value (CoV)": "Hardcoded Magic Values",
+    "Connascence of Name (CoN)": "Naming & Schema Coupling",
+    "Connascence of Type (CoT)": "Type Safety (Joins & Schemas)",
+    "Connascence of Meaning (CoM)": "Classification & Meaning",
 }
 
 SHORT_CHECK_LABELS: dict[str, str] = {
@@ -328,7 +328,10 @@ SHORT_CHECK_LABELS: dict[str, str] = {
     "ban_select_star": "star",
     "nomissingowner": "owner",
     "nomissingdescription": "desc",
+    "nomissingcolumndescription": "col_desc",
     "nomissinggrain": "grain",
+    "nomissingtablemetadata": "table_meta",
+    "nomissingcolumnmetadata": "col_meta",
     "join_type_parity": "join_parity",
     "classificationmacros": "macro",
     "classification_macros": "macro",
@@ -346,6 +349,8 @@ SHORT_CHECK_LABELS: dict[str, str] = {
     "connascence_of_value": "value",
     "filenameequalsmodelname": "filename",
     "filename_equals_modelname": "filename",
+    "nosubqueries": "subquery",
+    "no_subqueries": "subquery",
 }
 
 
@@ -357,7 +362,7 @@ def _get_action_phrase(check: str, count: int) -> str:
         return f"Fix {count} layer integrity violation{'s' if count != 1 else ''}"
     if check in ("banselectstar", "ban_select_star"):
         return f"Replace {count} wildcard SELECT * {'query' if count == 1 else 'queries'}"
-    if check in ("nomissingowner", "nomissingdescription", "nomissinggrain"):
+    if check in ("nomissingowner", "nomissingdescription", "nomissingcolumndescription", "nomissinggrain", "nomissingtablemetadata", "nomissingcolumnmetadata"):
         return f"Add missing contract metadata to {count} model{'s' if count != 1 else ''}"
     if check == "join_type_parity":
         return f"Align data types across {count} JOIN condition{'s' if count != 1 else ''}"
@@ -365,6 +370,8 @@ def _get_action_phrase(check: str, count: int) -> str:
         return f"Replace {count} positional GROUP BY reference{'s' if count != 1 else ''}"
     if check in ("nopositionalorderby", "no_positional_order_by"):
         return f"Replace {count} positional ORDER BY reference{'s' if count != 1 else ''}"
+    if check in ("nosubqueries", "no_subqueries"):
+        return f"Replace {count} inline subquer{'y' if count == 1 else 'ies'} with CTEs"
     return f"Resolve {count} {CHECK_LABELS.get(check, check)} defect{'s' if count != 1 else ''}"
 
 
@@ -768,7 +775,7 @@ def _domain_key(path: str | None) -> str:
     parts = Path(path).parts
     base_folder = None
     models_index = None
-    for base in ("models", "definitions"):
+    for base in ("models", "definitions", "assets"):
         if base in parts:
             base_folder = base
             models_index = parts.index(base)
@@ -781,7 +788,7 @@ def _domain_key(path: str | None) -> str:
     # Check whether the third component is a subdirectory (domain) or a model file
     if len(parts) > models_index + 2:
         third = parts[models_index + 2]
-        if not third.endswith((".sql", ".sqlx")):
+        if not third.lower().endswith((".sql", ".sqlx", ".py", ".r", ".yml", ".yaml")):
             return f"{base_folder}/{layer}/{third}"
     return f"{base_folder}/{layer}"
 
@@ -835,14 +842,19 @@ def calculate_domain_health(
     for r in roots_to_try:
         if not r.exists():
             continue
-        for base in ("models", "definitions"):
+        for base in ("models", "definitions", "assets"):
             base_dir = r / base
-            if base_dir.is_dir():
-                for p in base_dir.rglob("*"):
-                    if p.is_file() and p.suffix in (".sql", ".sqlx"):
-                        rel = str(p.relative_to(r)).replace("\\", "/")
-                        d_key = _domain_key(rel)
-                        domain_models[d_key].add(rel)
+            if not base_dir.is_dir():
+                continue
+            valid_exts = (
+                (".sql", ".sqlx", ".py", ".r", ".asset.yml", ".asset.yaml")
+                if base == "assets"
+                else (".sql", ".sqlx", ".py", ".r")
+            )
+            for p in iter_pruned_files(base_dir, valid_exts, project_root=r):
+                rel = str(p.relative_to(r)).replace("\\", "/")
+                d_key = _domain_key(rel)
+                domain_models[d_key].add(rel)
         if domain_models:
             break
 
@@ -927,7 +939,7 @@ def calculate_domain_health(
         breakdown_str = f"({', '.join(breakdown_parts)})" if breakdown_parts else ""
 
         clean_label = domain_label
-        for prefix in ("models/", "definitions/"):
+        for prefix in ("models/", "definitions/", "assets/"):
             if clean_label.startswith(prefix):
                 clean_label = clean_label[len(prefix) :]
 

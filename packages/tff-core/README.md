@@ -1,25 +1,22 @@
 # tff-core
 
-Core architectural linter and fitness function engine for data transformation pipelines.
+Core architectural linter and fitness function engine for **`tff`** (Transformation Fitness Functions).
 
-`tff-core` executes layer boundary validation, structural graph policies, schema contracts, and duplicate logic detection across dbt, SQLMesh, and Google Cloud Dataform projects.
+`tff-core` provides zero-warehouse-cost layer boundary validation, structural graph policies, schema contracts, and duplicate logic detection—leading with **dbt** (zero `dbt-core` runtime dependency via `manifest.json`), with additional adapters for **SQLMesh** and **Google Cloud Dataform**.
 
 ## Installation
 
-Install `tff-core` with the adapter corresponding to your transformation engine:
+The PyPI package name is **`tff-core`**, and the CLI command is **`tff`**:
 
 ```bash
-# dbt adapter
+# dbt (recommended — lightweight manifest + sqlglot analysis)
 pip install "tff-core[dbt]"
+# or zero-install via uvx:
+uvx --from "tff-core[dbt]" tff check
 
-# SQLMesh adapter
+# Additional adapters: SQLMesh & Dataform
 pip install "tff-core[sqlmesh]"
-
-# Dataform adapter
 pip install "tff-core[dataform]"
-
-# All adapters
-pip install "tff-core[all]"
 ```
 
 ## Architecture
@@ -34,6 +31,12 @@ pip install "tff-core[all]"
 ## Documentation
 
 For CLI usage, configuration specifications, and rule authoring, refer to the [main documentation](https://tff.readthedocs.io/) and the [tff repository](https://github.com/tjirab/tff).
+
+## Security & Trust Model
+
+> **Trust model:** `tff` dynamically loads and executes custom Python linter rules from your project's `linter/` directory (in SQLMesh projects) or configured plugin paths, and reads filesystem paths declared in `fitness_functions.yaml` and related JSON files (such as schema contract groups or exclusion files).
+>
+> **Run `tff` only against repositories you trust**, the same as you would run `sqlmesh plan`, `dbt compile`, or `make test`. Do not run `tff check` or `tff lint` on untrusted repositories without first reviewing project Python scripts and configuration files.
 
 ## License
 

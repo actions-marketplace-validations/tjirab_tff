@@ -9,7 +9,7 @@ import inspect
 import logging
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 if TYPE_CHECKING:
     from tff.core.adapter import PipelineAdapter
@@ -132,6 +132,7 @@ def extract_and_register_from_module(
                 obj.__module__.startswith("tff.dbt")
                 or obj.__module__.startswith("tff.sqlmesh")
                 or obj.__module__.startswith("tff.dataform")
+                or obj.__module__.startswith("tff.bruin")
                 or obj.__module__.startswith("tff.core")
             )
             if not is_builtin_adapter and (
@@ -160,12 +161,45 @@ def extract_and_register_from_module(
     return registered
 
 
+def _assert_plugins_allowed(
+    plugins: Sequence[str | Path],
+    project_root: Path | None = None,
+    safe_mode: bool | None = None,
+) -> None:
+    """Raise TffConfigError if local Python plugin loading is blocked by safe mode."""
+    from tff.core.config import is_safe_mode
+    from tff.core.exceptions import TffConfigError
+
+    if is_safe_mode(safe_mode):
+        raise TffConfigError(
+            "Loading local Python plugins is disabled in --safe-mode.",
+            path=project_root,
+            hint=(
+                "Review configured 'plugins' files for untrusted code and re-run "
+                "without --safe-mode (or set safe-mode: 'false' in GitHub Actions) "
+                "for trusted repositories."
+            ),
+            details={"plugins": [str(p) for p in plugins]},
+        )
+
+
 def load_plugin_module_or_file(
     path_or_module: str | Path,
     project_root: Path | None = None,
     registry: CheckRegistry | None = None,
+    *,
+    safe_mode: bool | None = None,
 ) -> list[CheckDefinition]:
-    """Load a plugin from a Python file path or importable module name."""
+    """Load a plugin from a Python file path or importable module name.
+
+    Raises TffConfigError when safe mode is active.
+    """
+    _assert_plugins_allowed(
+        [path_or_module],
+        project_root=project_root,
+        safe_mode=safe_mode,
+    )
+
     if registry is None:
         from tff.core.registry import registry as default_registry
 
@@ -208,6 +242,7 @@ def load_plugin_module_or_file(
                     local_candidate.with_suffix(".py"),
                     project_root=project_root,
                     registry=registry,
+                    safe_mode=safe_mode,
                 )
             raise ImportError(
                 f"Failed to import plugin module '{raw_str}': {e}"
@@ -217,11 +252,25 @@ def load_plugin_module_or_file(
 
 
 def load_plugins(
-    plugins: list[str | Path],
+    plugins: Sequence[str | Path],
     project_root: Path | None = None,
     registry: CheckRegistry | None = None,
+    *,
+    safe_mode: bool | None = None,
 ) -> list[CheckDefinition]:
-    """Load a collection of plugins and return all registered check definitions."""
+    """Load a collection of plugins and return all registered check definitions.
+
+    Raises TffConfigError when safe mode is active and ``plugins`` is non-empty.
+    """
+    if not plugins:
+        return []
+
+    _assert_plugins_allowed(
+        plugins,
+        project_root=project_root,
+        safe_mode=safe_mode,
+    )
+
     if registry is None:
         from tff.core.registry import registry as default_registry
 
@@ -238,6 +287,7 @@ def load_plugins(
             plugin,
             project_root=project_root,
             registry=registry,
+            safe_mode=safe_mode,
         )
         all_registered.extend(newly_registered)
     return all_registered

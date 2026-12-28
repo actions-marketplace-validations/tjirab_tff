@@ -197,11 +197,19 @@ def clean_jinja_for_parsing(sql: str, provider: str | None = None) -> str:
     # 5. Replace Jinja statement blocks {% ... %} with a space
     sql = re.sub(r"\{%.*?%\}", " ", sql, flags=re.DOTALL)
 
-    # 6. Replace SQLMesh macros with dummy identifier (skip for dbt/dataform providers)
-    if provider not in ("dbt", "dataform"):
+    # 6. Replace SQLMesh macros with dummy identifier (skip for dbt/dataform/bruin providers)
+    if provider not in ("dbt", "dataform", "bruin"):
         sql = _strip_sqlmesh_macros(sql)
 
     return sql
+
+
+BRUIN_SQL_HEADER_RE = re.compile(r"/\*\s*@bruin\b(.*?)@bruin\s*\*/", re.DOTALL)
+
+
+def clean_bruin_for_parsing(sql: str) -> str:
+    """Strip /* @bruin ... @bruin */ metadata blocks from Bruin SQL assets."""
+    return BRUIN_SQL_HEADER_RE.sub("", sql).strip()
 
 
 def _strip_balanced_block(text: str, keyword: str) -> str:

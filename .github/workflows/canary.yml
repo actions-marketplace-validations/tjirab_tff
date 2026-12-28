@@ -1,0 +1,50 @@
+name: Upstream Canary
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  canary:
+    name: Upstream Compatibility Canary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install base project dependencies
+        run: uv sync --all-extras --frozen
+
+      - name: Install latest upstream dependencies
+        run: |
+          uv pip install --upgrade --pre sqlglot sqlmesh dbt-core
+
+      - name: Log installed dependency versions
+        run: |
+          uv run python -c "import sqlglot, sqlmesh; print(f'sqlglot: {sqlglot.__version__}\nsqlmesh: {sqlmesh.__version__}')"
+
+      - name: Run test suite against upstream
+        id: test_run
+        run: uv run pytest -n auto
+
+      - name: Report Canary Failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --repo ${{ github.repository }} \
+            --title "ci(canary): upstream regression detected against latest dependencies" \
+            --label "ci" \
+            --body "The scheduled upstream canary workflow encountered failures when running the test suite against upstream releases of \`sqlglot\`, \`sqlmesh\`, and \`dbt-core\`.
+
+            Run details: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"

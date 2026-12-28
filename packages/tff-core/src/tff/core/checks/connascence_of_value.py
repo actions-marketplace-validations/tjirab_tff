@@ -12,6 +12,7 @@ from tff.core.report import LintFinding
 from tff.core.utils.paths import model_path_relative, get_layer_from_path
 
 COV_DOCS_URL = "https://tff.readthedocs.io/en/latest/rules_and_checks/#connascence-of-value-connascence_of_value"
+_SYNTHETIC_PARSER_TOKENS = ("__jinja_var__", "__dataform_var__", "__sqlmesh_macro__")
 
 
 def get_literal_value(node: exp.Literal) -> str:
@@ -69,8 +70,8 @@ def is_ignored_literal(node: exp.Literal) -> bool:
     ):
         return True
 
-    # 4. SplitPart delimiter or part index, e.g. split_part(email, '@', 2)
-    if isinstance(parent, exp.SplitPart) and target != parent.this:
+    # 4. Split / SplitPart delimiter or part index, e.g. split_part(email, '@', 2), split(email, '@')
+    if isinstance(parent, (exp.Split, exp.SplitPart)) and target != parent.this:
         return True
 
     # 5. Positional slicing/substring functions
@@ -110,6 +111,14 @@ def is_ignored_literal(node: exp.Literal) -> bool:
     if isinstance(parent, exp.Initcap) and target != parent.this:
         return True
 
+    # 12. ArrayToString delimiter argument, e.g. array_to_string(arr, ', ')
+    if isinstance(parent, exp.ArrayToString) and target != parent.this:
+        return True
+
+    # 13. GroupConcat / StringAgg / Listagg separator argument, e.g. string_agg(col, ', '), group_concat(col, ', ')
+    if isinstance(parent, exp.GroupConcat) and target == parent.args.get("separator"):
+        return True
+
     return False
 
 
@@ -146,6 +155,8 @@ def collect_connascence_of_value_findings(
                     continue
 
                 val = get_literal_value(node)
+                if node.is_string and any(tok in val for tok in _SYNTHETIC_PARSER_TOKENS):
+                    continue
                 val_lower = val.lower()
 
                 if (
@@ -202,7 +213,7 @@ def collect_connascence_of_value_findings(
 
                 display_val = format_literal_display(occ["val"])
                 message = (
-                    f"Literal '{display_val}' is duplicated in {others_str} (CoV). "
+                    f"Literal '{display_val}' is duplicated in {others_str}, risking silent drift when business values change. "
                     f"Centralize via macro, seed, or upstream model. See {COV_DOCS_URL}"
                 )
 

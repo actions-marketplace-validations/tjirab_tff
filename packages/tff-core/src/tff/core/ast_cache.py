@@ -23,7 +23,7 @@ DEFAULT_CACHE_DIR_NAME = ".tff_cache"
 AST_CACHE_SUBDIR = "ast"
 SQLGLOT_VERSION = getattr(sqlglot, "__version__", "unknown")
 
-_MEM_CACHE: dict[str, exp.Expression] = {}
+_MEM_CACHE: dict[str, exp.Expr] = {}
 _MEM_CACHE_LOCK = threading.Lock()
 _MAX_MEM_CACHE_SIZE = 1024
 
@@ -72,7 +72,7 @@ def get_cached_ast(
     cache_key: str,
     cache_dir: Path | None = None,
     project_root: Path | None = None,
-) -> exp.Expression | None:
+) -> exp.Expr | None:
     """Retrieve a cached AST expression from memory or disk by cache key if available."""
     # Fast L1 in-memory lookup
     with _MEM_CACHE_LOCK:
@@ -103,7 +103,7 @@ def get_cached_ast(
 
 def set_cached_ast(
     cache_key: str,
-    expression: exp.Expression,
+    expression: exp.Expr,
     cache_dir: Path | None = None,
     project_root: Path | None = None,
 ) -> None:
@@ -140,12 +140,13 @@ def parse_sql_with_cache(
     cache_dir: Path | None = None,
     project_root: Path | None = None,
     enabled: bool = True,
-) -> exp.Expression | None:
+    config: FitnessFunctionsConfig | None = None,
+) -> exp.Expr | None:
     """Parse SQL using SQLGlot, using disk cache if enabled and allowed by environment."""
     if not sql or not sql.strip():
         return None
 
-    if not enabled or not is_cache_enabled():
+    if not enabled or not is_cache_enabled(config=config):
         try:
             return sqlglot.parse_one(sql, read=dialect)
         except Exception:

@@ -190,9 +190,12 @@ class CustomExclusionsChecker:
 
         violations = []
         layer_order = self.config.layers.order
+        layer_prefixes = self.config.layers.prefixes
         marts_layer = self.config.rules.mart_naming.layer_name
 
-        model_layer, model_domain = resolve_layer_and_domain(model, layer_order, marts_layer)
+        model_layer, model_domain = resolve_layer_and_domain(
+            model, layer_order, marts_layer, prefixes=layer_prefixes
+        )
         if not model_layer:
             return []
 
@@ -202,7 +205,9 @@ class CustomExclusionsChecker:
                 if not dependency_model:
                     continue
 
-                dep_layer, dep_domain = resolve_layer_and_domain(dependency_model, layer_order, marts_layer)
+                dep_layer, dep_domain = resolve_layer_and_domain(
+                    dependency_model, layer_order, marts_layer, prefixes=layer_prefixes
+                )
                 if not dep_layer:
                     continue
 
@@ -245,6 +250,7 @@ def collect_custom_exclusion_findings(
         if p.exists():
             exclusions_path = p
     checker = CustomExclusionsChecker(models, exclusions_path, config=config)
+    severity = config.checks.custom_exclusions.severity or "error"
     findings: list[LintFinding] = []
 
     for model_name, model in models.items():
@@ -256,7 +262,7 @@ def collect_custom_exclusion_findings(
                 findings.append(
                     LintFinding(
                         check="custom_exclusions",
-                        severity="error",
+                        severity=severity,
                         model=str(model.name),
                         path=model_path_relative(model),
                         message=message.removeprefix(f"Model '{model.name}' ").strip(),

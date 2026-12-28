@@ -88,11 +88,11 @@ def test_sqlmesh_example_corpus_snapshot():
     assert "layer_integrity" in error_checks
     assert "join_type_parity" in error_checks
 
-    # Verify duplicate CTEs (Connascence of Algorithm) are flagged with warnings
+    # Verify duplicate CTEs are flagged with plain-language impact warnings
     dup_cte_findings = [f for f in warning_findings if f.check == "duplicate_ctes"]
     assert len(dup_cte_findings) == 4
     for f in dup_cte_findings:
-        assert "Connascence of Algorithm" in f.message
+        assert "has duplicate transformation logic" in f.message
 
 
 def test_dataform_example_corpus_snapshot():
@@ -109,6 +109,23 @@ def test_dataform_example_corpus_snapshot():
     )
 
     assert models_checked == 2
+    assert len(findings) == 0
+
+
+def test_bruin_example_corpus_snapshot():
+    """Verify that minimal-bruin-project runs cleanly without false positives."""
+    project_path = _get_example_project("minimal-bruin-project")
+    provider = _detect_provider(project_path)
+    assert provider == "bruin"
+
+    adapter = get_adapter(provider)
+    config = FitnessFunctionsConfig()
+    findings, models_checked, _ = adapter.run_checks(
+        project_root=project_path,
+        config=config,
+    )
+
+    assert models_checked == 3
     assert len(findings) == 0
 
 
